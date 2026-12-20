@@ -269,6 +269,8 @@ class StabilizerSettings {
     this.fastStrokes = 0,
     this.legacy = false,
     this.smoothEdges = true,
+    this.speedAffectsWidth = true,
+    this.speedSensitivity = 0.65,
     this.fadeApplyToBrush = false,
     this.forceFade = false,
     this.fadeStart = 40,
@@ -282,6 +284,8 @@ class StabilizerSettings {
   int fastStrokes;
   bool legacy;
   bool smoothEdges;
+  bool speedAffectsWidth;
+  double speedSensitivity; // 0..1
   bool fadeApplyToBrush;
   bool forceFade;
   int fadeStart;

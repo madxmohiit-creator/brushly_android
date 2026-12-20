@@ -86,6 +86,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   int _bucketTolerance = 26;
   int _bucketExpandPx = 1;
   bool _bucketGapRecognition = true;
+  bool _bucketActiveLayerOnly = true;
   Uint8List? _selectionMask;
   int _selMaskW = 0;
   int _selMaskH = 0;
@@ -113,6 +114,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   Offset? _strokeStart;
   Offset? _smoothedPt;
   List<Offset> _currentStroke = [];
+  List<double> _currentStrokeTimes = [];
+  final Stopwatch _strokeClock = Stopwatch();
+  final ValueNotifier<int> _previewTick = ValueNotifier<int>(0);
   Path? _previewPath;
   Path? _selectionDisplayPath;
   Path? _selectionClipPath;
@@ -127,7 +131,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
   bool get _taperApplies =>
       !_shapeApplies &&
-      _stabilizer.forceFade &&
+      (_stabilizer.forceFade || _stabilizer.speedAffectsWidth) &&
       (_activeTool == StudioTool.brush ||
           _activeTool == StudioTool.eraser ||
           _activeTool == StudioTool.specialPen);
@@ -151,6 +155,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   void dispose() {
     _antsTimer?.cancel();
     _blurSourceBlurred?.dispose();
+    _previewTick.dispose();
     _viewCtrl.dispose();
     super.dispose();
   }
@@ -470,12 +475,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     }
 
     _pushUndo();
+    _strokeClock
+      ..reset()
+      ..start();
     _strokeStart = pt;
     _smoothedPt = pt;
     _currentStroke = [pt];
-    setState(() {
-      _previewPath = _buildPreviewPath();
-    });
+    _currentStrokeTimes = [0.0];
+    _previewPath = _buildPreviewPath();
+    _previewTick.value++;
   }
 
   void _onCanvasPanUpdate(DragUpdateDetails d) {
@@ -511,18 +519,20 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     }
     _smoothedPt = next;
     _currentStroke.add(next);
+    _currentStrokeTimes.add(_strokeClock.elapsedMicroseconds / 1000.0);
 
     if (_activeTool == StudioTool.blur) {
       if (!_blurApplying) {
         _applyBlurAlongStroke(List<Offset>.from(_currentStroke));
       }
-      setState(() => _previewPath = _buildPreviewPath());
+      _previewPath = _buildPreviewPath();
+      _previewTick.value++;
       return;
     }
 
-    setState(() {
-      _previewPath = _buildPreviewPath();
-    });
+    // Repaint ONLY the active stroke overlay (no full Scaffold rebuild!)
+    _previewPath = _buildPreviewPath();
+    _previewTick.value++;
   }
 
   Future<void> _onCanvasPanEnd(DragEndDetails _) async {
@@ -576,12 +586,13 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       paint.style = PaintingStyle.fill;
     }
     await _commitPathToActiveLayer(finalPath, paint);
-    setState(() {
-      _previewPath = null;
-      _currentStroke = [];
-      _strokeStart = null;
-      _smoothedPt = null;
-    });
+    _strokeClock.stop();
+    _previewPath = null;
+    _currentStroke = [];
+    _currentStrokeTimes = [];
+    _strokeStart = null;
+    _smoothedPt = null;
+    _previewTick.value++;
   }
 
   Path _buildPreviewPath() {
@@ -594,7 +605,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
         cornerRadius: _smartShape.cornerRadius,
       );
     }
-    return _buildSymmetryStrokePath(_currentStroke);
+    return _buildSymmetryStrokePath(_currentStroke, timestampsMs: _currentStrokeTimes);
   }
 
   Path _buildFinalStrokePath() {
@@ -607,38 +618,52 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       );
     }
     var pts = _currentStroke;
-    if (_stabilizer.method == StabilizerMethod.after) {
+    List<double>? times = _currentStrokeTimes;
+    if (_stabilizer.method == StabilizerMethod.after && _stabilizer.constant > 0) {
       pts = GeometryUtils.smoothStrokeAfter(pts, _stabilizer.constant);
+      // Resample timestamps linearly to stay aligned with Chaikin-smoothed point count.
+      if (times.isNotEmpty && pts.length != times.length) {
+        final tMax = times.last;
+        times = List<double>.generate(
+          pts.length,
+          (i) => pts.length > 1 ? (tMax * i) / (pts.length - 1) : 0.0,
+        );
+      }
     }
     if (_smartShape.enabled && _activeTool == StudioTool.brush && !_taperApplies) {
       final smart = GeometryUtils.recognizeSmartShape(pts, _smartShape.tolerance);
       if (smart != null) return smart;
     }
-    return _buildSymmetryStrokePath(pts);
+    return _buildSymmetryStrokePath(pts, timestampsMs: times);
   }
 
-  Path _buildSymmetryStrokePath(List<Offset> pts) {
+  Path _buildSymmetryStrokePath(List<Offset> pts, {List<double>? timestampsMs}) {
     final combined = Path();
     if (pts.isEmpty) return combined;
-    final copies = GeometryUtils.expandSymmetry(
+
+    // Expand symmetry ONCE per point instead of re-computing inside nested loops (much faster!).
+    final firstSym = GeometryUtils.expandSymmetry(
       pts.first,
       _symmetryMode,
       _canvasSize,
       radialDivisions: _radialDivisions,
-    ).length;
+    );
+    final copies = firstSym.length;
+    final perCopy = List<List<Offset>>.generate(copies, (c) => [firstSym[c]]);
+    for (var i = 1; i < pts.length; i++) {
+      final row = GeometryUtils.expandSymmetry(
+        pts[i],
+        _symmetryMode,
+        _canvasSize,
+        radialDivisions: _radialDivisions,
+      );
+      for (var c = 0; c < copies; c++) {
+        perCopy[c].add(row[c]);
+      }
+    }
 
     for (var copyIdx = 0; copyIdx < copies; copyIdx++) {
-      final copyPts = <Offset>[];
-      for (var i = 0; i < pts.length; i++) {
-        copyPts.add(
-          GeometryUtils.expandSymmetry(
-            pts[i],
-            _symmetryMode,
-            _canvasSize,
-            radialDivisions: _radialDivisions,
-          )[copyIdx],
-        );
-      }
+      final copyPts = perCopy[copyIdx];
       if (_taperApplies) {
         combined.addPath(
           GeometryUtils.buildTaperedStrokePath(
@@ -646,6 +671,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
             brushSize: _brushSize,
             settings: _stabilizer,
             brushTaper: _activeBrush.taper,
+            timestampsMs: timestampsMs,
           ),
           Offset.zero,
         );
@@ -730,19 +756,37 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   }
 
   Future<void> _runBucketFillAt(Offset pt) async {
-    final flat = await _flattenCanvas(includeBg: true);
-    final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 840);
-    flat.dispose();
-    if (!mounted) return;
-
-    // Detect if the tapped spot on the active layer is transparent so we can
-    // paint UNDER anti-aliased outlines (BlendMode.dstOver) for ZERO white halo!
     final activeImg = _activeLayer.image;
     final nx = (pt.dx / _canvasSize.width).clamp(0.0, 1.0).toDouble();
     final ny = (pt.dy / _canvasSize.height).clamp(0.0, 1.0).toDouble();
     final underStroke = activeImg != null
         ? await RasterOps.isPixelTransparent(activeImg, nx, ny)
         : true;
+
+    // Universal standalone rule: by default Bucket ONLY inspects the active layer
+    // so shapes/opacity on other layers NEVER interfere with filling this layer.
+    ui.Image sourceImg;
+    var shouldDisposeSource = false;
+    if (_bucketActiveLayerOnly) {
+      if (activeImg == null) {
+        _pushUndo();
+        await _commitPathToActiveLayer(
+          Path()..addRect(Offset.zero & _canvasSize),
+          Paint()
+            ..color = _brushColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble())
+            ..style = PaintingStyle.fill,
+        );
+        return;
+      }
+      sourceImg = activeImg;
+    } else {
+      sourceImg = await _flattenCanvas(includeBg: true);
+      shouldDisposeSource = true;
+    }
+
+    final raster = await RasterOps.rasterizeForAnalysis(sourceImg, maxSide: 780);
+    if (shouldDisposeSource) sourceImg.dispose();
+    if (!mounted) return;
 
     final sx = (nx * raster.width).floor().clamp(0, raster.width - 1).toInt();
     final sy = (ny * raster.height).floor().clamp(0, raster.height - 1).toInt();
@@ -1130,28 +1174,44 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                 child: Stack(
                                   clipBehavior: Clip.none,
                                   children: [
+                                    // Cached layer stack + background + guides (isolated from active stroke!)
                                     Positioned.fill(
-                                      child: CustomPaint(
-                                        size: _canvasSize,
-                                        painter: StudioCanvasPainter(
-                                          canvasSize: _canvasSize,
-                                          layers: _layers,
-                                          bgMode: _bgMode,
-                                          zoomDisplay: _zoomDisplay,
-                                          grid: _grid,
-                                          manga: _manga,
-                                          rulerMode: _rulerMode,
-                                          rulerColor: _rulerColor,
-                                          symmetryMode: _symmetryMode,
-                                          symmetryColor: _symmetryColor,
-                                          radialDivisions: _radialDivisions,
-                                          straightAngleRad: _straightAngleRad,
-                                          activePath: _previewPath,
-                                          activePaint: _previewPath != null ? _buildActivePaint() : null,
-                                          selectionPath: _selectionDisplayPath,
-                                          marchingPhase: _marchingPhase,
-                                          eyedropperPos: _eyedropperPos,
-                                          eyedropperColor: _eyedropperColor,
+                                      child: RepaintBoundary(
+                                        child: CustomPaint(
+                                          size: _canvasSize,
+                                          painter: StudioCanvasPainter(
+                                            canvasSize: _canvasSize,
+                                            layers: _layers,
+                                            bgMode: _bgMode,
+                                            zoomDisplay: _zoomDisplay,
+                                            grid: _grid,
+                                            manga: _manga,
+                                            rulerMode: _rulerMode,
+                                            rulerColor: _rulerColor,
+                                            symmetryMode: _symmetryMode,
+                                            symmetryColor: _symmetryColor,
+                                            radialDivisions: _radialDivisions,
+                                            straightAngleRad: _straightAngleRad,
+                                            selectionPath: _selectionDisplayPath,
+                                            marchingPhase: _marchingPhase,
+                                            eyedropperPos: _eyedropperPos,
+                                            eyedropperColor: _eyedropperColor,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    // Ultra-fast isolated active stroke overlay (never rebuilds UI during drag!)
+                                    Positioned.fill(
+                                      child: IgnorePointer(
+                                        child: RepaintBoundary(
+                                          child: CustomPaint(
+                                            size: _canvasSize,
+                                            painter: _ActiveStrokePainter(
+                                              repaint: _previewTick,
+                                              pathProvider: () => _previewPath,
+                                              paintProvider: _buildActivePaint,
+                                            ),
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -2170,6 +2230,43 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                   ),
                 ),
                 BrushlyTip(
+                  title: 'Speed Affects Edges',
+                  description: 'Makes fast strokes thinner and slow strokes fuller for natural ink feel.',
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Speed Affects Edges'),
+                    subtitle: const Text('Writing speed dynamically changes line width'),
+                    value: _stabilizer.speedAffectsWidth,
+                    onChanged: (v) {
+                      setState(() => _stabilizer.speedAffectsWidth = v);
+                      setS(() {});
+                    },
+                  ),
+                ),
+                if (_stabilizer.speedAffectsWidth)
+                  Row(
+                    children: [
+                      SizedBox(
+                        width: 88,
+                        child: Text(
+                          'Speed ${(_stabilizer.speedSensitivity * 100).round()}%',
+                          style: const TextStyle(fontSize: 13),
+                        ),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          min: 0.1,
+                          max: 1.0,
+                          value: _stabilizer.speedSensitivity.clamp(0.1, 1.0).toDouble(),
+                          onChanged: (v) {
+                            setState(() => _stabilizer.speedSensitivity = v);
+                            setS(() {});
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                BrushlyTip(
                   title: 'Force Fade Taper',
                   description: 'Narrows the start and end of every stroke into a smooth tapered tip.',
                   child: SwitchListTile(
@@ -3007,6 +3104,21 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                 onPressed: () => setState(() => _bucketGapRecognition = !_bucketGapRecognition),
               ),
             ),
+            BrushlyTip(
+              title: _bucketActiveLayerOnly ? 'Scope: Current Layer Only' : 'Scope: All Visible Layers',
+              description: _bucketActiveLayerOnly
+                  ? 'Bucket only sees this layer so other layers never interfere.'
+                  : 'Bucket fills using outlines across all visible layers.',
+              child: IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  _bucketActiveLayerOnly ? Icons.filter_1 : Icons.layers,
+                  size: 18,
+                  color: _bucketActiveLayerOnly ? scheme.primary : scheme.onSurfaceVariant,
+                ),
+                onPressed: () => setState(() => _bucketActiveLayerOnly = !_bucketActiveLayerOnly),
+              ),
+            ),
           ],
         ),
       ),
@@ -3194,4 +3306,35 @@ class _LoupeGridPainter extends CustomPainter {
       oldDelegate.centerY != centerY ||
       oldDelegate.rgba != rgba;
 }
+
+class _ActiveStrokePainter extends CustomPainter {
+  _ActiveStrokePainter({
+    required Listenable repaint,
+    required this.pathProvider,
+    required this.paintProvider,
+  }) : super(repaint: repaint);
+
+  final Path? Function() pathProvider;
+  final Paint Function() paintProvider;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = pathProvider();
+    if (path == null) return;
+    final p = paintProvider();
+    if (p.blendMode == ui.BlendMode.clear) {
+      p
+        ..blendMode = ui.BlendMode.srcOver
+        ..color = Colors.white.withValues(alpha: 0.72);
+    }
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    canvas.drawPath(path, p);
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant _ActiveStrokePainter oldDelegate) => true;
+}
+
 

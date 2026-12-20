@@ -85,21 +85,27 @@ class GeometryUtils {
   }
 
   /// Builds a variable-width filled polygon [Path] with silky tapered start/end tips
-  /// (same ribbon outline geometry used by variable-width ink engines).
+  /// and optional writing-speed (velocity) dynamics so faster strokes naturally thin out
+  /// like an ink pen while slower strokes remain bold.
   static Path buildTaperedStrokePath(
     List<Offset> rawPts, {
     required double brushSize,
     required StabilizerSettings settings,
     double brushTaper = 0.0,
+    List<double>? timestampsMs,
   }) {
     final path = Path();
     if (rawPts.isEmpty) return path;
 
+    final hasTimes = timestampsMs != null && timestampsMs.length == rawPts.length;
+
     // Filter near-duplicate consecutive points so normals never become degenerate/NaN.
     final pts = <Offset>[rawPts.first];
+    final times = <double>[hasTimes ? timestampsMs.first : 0.0];
     for (var i = 1; i < rawPts.length; i++) {
       if ((rawPts[i] - pts.last).distance >= 0.75) {
         pts.add(rawPts[i]);
+        times.add(hasTimes ? timestampsMs[i] : i * 16.0);
       }
     }
     if (pts.length < 2) {
@@ -108,17 +114,28 @@ class GeometryUtils {
       return path;
     }
 
-    // Cumulative arc length along the stroke.
+    // Cumulative arc length + smoothed velocity (px/ms) along the stroke.
     final cumLen = List<double>.filled(pts.length, 0.0);
+    final smoothVel = List<double>.filled(pts.length, 0.0);
     for (var i = 1; i < pts.length; i++) {
-      cumLen[i] = cumLen[i - 1] + (pts[i] - pts[i - 1]).distance;
+      final d = (pts[i] - pts[i - 1]).distance;
+      cumLen[i] = cumLen[i - 1] + d;
+      final dt = math.max(4.0, times[i] - times[i - 1]);
+      final v = d / dt; // px/ms
+      smoothVel[i] = i == 1 ? v : (smoothVel[i - 1] * 0.68 + v * 0.32);
     }
+    if (pts.length > 1) smoothVel[0] = smoothVel[1];
+
     final totalLen = cumLen.last;
     if (totalLen < 1.0) {
       final r = math.max(1.0, brushSize * 0.5);
       path.addOval(Rect.fromCircle(center: pts.first, radius: r));
       return path;
     }
+
+    final useSpeed = settings.speedAffectsWidth && hasTimes && settings.speedSensitivity > 0.01;
+    final sens = settings.speedSensitivity.clamp(0.0, 1.0).toDouble();
+    final refSpeed = math.max(0.9, 2.8 - sens * 1.45); // px/ms for full thinning
 
     final left = <Offset>[];
     final right = <Offset>[];
@@ -141,7 +158,14 @@ class GeometryUtils {
       }
 
       final u = (cumLen[i] / totalLen).clamp(0.0, 1.0).toDouble();
-      final hw = math.max(0.35, (brushSize * 0.5) * fadeFactor(u, settings, brushTaper));
+      var widthMult = settings.forceFade ? fadeFactor(u, settings, brushTaper) : 1.0;
+      if (useSpeed) {
+        final vNorm = (smoothVel[i] / refSpeed).clamp(0.0, 1.0).toDouble();
+        // Smooth inverse curve: fast flicks taper cleanly while slow strokes stay full.
+        final speedMult = 1.0 - math.pow(vNorm, 0.82).toDouble() * (0.78 * sens);
+        widthMult *= speedMult.clamp(0.16, 1.0).toDouble();
+      }
+      final hw = math.max(0.35, (brushSize * 0.5) * widthMult);
       left.add(Offset(pts[i].dx + nx * hw, pts[i].dy + ny * hw));
       right.add(Offset(pts[i].dx - nx * hw, pts[i].dy - ny * hw));
     }
