@@ -91,6 +91,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   int _bucketExpandPx = 1;
   bool _bucketGapRecognition = true;
   bool _bucketActiveLayerOnly = true;
+  bool _bucketBusy = false;
   Uint8List? _selectionMask;
   int _selMaskW = 0;
   int _selMaskH = 0;
@@ -746,144 +747,212 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   }
 
   Future<void> _runMagicWandAt(Offset pt) async {
-    final flat = await _flattenCanvas(includeBg: true);
-    final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 780);
-    flat.dispose();
-    if (!mounted) return;
+    if (_bucketBusy) return;
+    _bucketBusy = true;
+    try {
+      final flat = await _flattenCanvas(includeBg: true);
+      final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 1400);
+      flat.dispose();
+      if (!mounted) return;
 
-    final sx = ((pt.dx / _canvasSize.width) * raster.width)
-        .floor()
-        .clamp(0, raster.width - 1)
-        .toInt();
-    final sy = ((pt.dy / _canvasSize.height) * raster.height)
-        .floor()
-        .clamp(0, raster.height - 1)
-        .toInt();
+      final sx = ((pt.dx / _canvasSize.width) * raster.width)
+          .floor()
+          .clamp(0, raster.width - 1)
+          .toInt();
+      final sy = ((pt.dy / _canvasSize.height) * raster.height)
+          .floor()
+          .clamp(0, raster.height - 1)
+          .toInt();
 
-    final newMask = RasterOps.computeFloodMask(
-      rgba: raster.rgba,
-      width: raster.width,
-      height: raster.height,
-      startX: sx,
-      startY: sy,
-      tolerance: _wandTolerance,
-      gapRecognition: _wandGapRecognition,
-      smartEdge: true,
-    );
+      final newMask = await RasterOps.computeFloodMaskAsync(
+        rgba: raster.rgba,
+        width: raster.width,
+        height: raster.height,
+        startX: sx,
+        startY: sy,
+        tolerance: _wandTolerance,
+        gapRecognition: _wandGapRecognition,
+        smartEdge: true,
+      );
+      if (!mounted) return;
 
-    Uint8List merged;
-    if (_selCombineMode == SelectionCombineMode.replace ||
-        _selectionMask == null ||
-        _selMaskW != raster.width ||
-        _selMaskH != raster.height) {
-      merged = newMask;
-    } else {
-      merged = Uint8List.fromList(_selectionMask!);
-      for (var i = 0; i < merged.length; i++) {
-        if (_selCombineMode == SelectionCombineMode.add) {
-          if (newMask[i] == 1) merged[i] = 1;
-        } else {
-          if (newMask[i] == 1) merged[i] = 0;
+      Uint8List merged;
+      if (_selCombineMode == SelectionCombineMode.replace ||
+          _selectionMask == null ||
+          _selMaskW != raster.width ||
+          _selMaskH != raster.height) {
+        merged = newMask;
+      } else {
+        merged = Uint8List.fromList(_selectionMask!);
+        for (var i = 0; i < merged.length; i++) {
+          if (_selCombineMode == SelectionCombineMode.add) {
+            if (newMask[i] == 1) merged[i] = 1;
+          } else {
+            if (newMask[i] == 1) merged[i] = 0;
+          }
         }
       }
+
+      final scaleX = _canvasSize.width / raster.width;
+      final scaleY = _canvasSize.height / raster.height;
+      final boundary = RasterOps.maskToBoundaryPath(
+        mask: merged,
+        maskWidth: raster.width,
+        maskHeight: raster.height,
+        scaleX: scaleX,
+        scaleY: scaleY,
+      );
+      final fill = RasterOps.maskToFillPath(
+        mask: merged,
+        maskWidth: raster.width,
+        maskHeight: raster.height,
+        scaleX: scaleX,
+        scaleY: scaleY,
+      );
+
+      setState(() {
+        _selectionMask = merged;
+        _selMaskW = raster.width;
+        _selMaskH = raster.height;
+        _selectionDisplayPath = boundary;
+        _selectionClipPath = fill;
+      });
+    } finally {
+      _bucketBusy = false;
     }
-
-    final scaleX = _canvasSize.width / raster.width;
-    final scaleY = _canvasSize.height / raster.height;
-    final boundary = RasterOps.maskToBoundaryPath(
-      mask: merged,
-      maskWidth: raster.width,
-      maskHeight: raster.height,
-      scaleX: scaleX,
-      scaleY: scaleY,
-    );
-    final fill = RasterOps.maskToFillPath(
-      mask: merged,
-      maskWidth: raster.width,
-      maskHeight: raster.height,
-      scaleX: scaleX,
-      scaleY: scaleY,
-    );
-
-    setState(() {
-      _selectionMask = merged;
-      _selMaskW = raster.width;
-      _selMaskH = raster.height;
-      _selectionDisplayPath = boundary;
-      _selectionClipPath = fill;
-    });
   }
 
   Future<void> _runBucketFillAt(Offset pt) async {
-    final activeImg = _activeLayer.image;
-    final nx = (pt.dx / _canvasSize.width).clamp(0.0, 1.0).toDouble();
-    final ny = (pt.dy / _canvasSize.height).clamp(0.0, 1.0).toDouble();
-    final underStroke = activeImg != null
-        ? await RasterOps.isPixelTransparent(activeImg, nx, ny)
-        : true;
+    if (_bucketBusy) return;
+    _bucketBusy = true;
+    try {
+      final activeLayer = _activeLayer;
+      final activeImg = activeLayer.image;
+      final nx = (pt.dx / _canvasSize.width).clamp(0.0, 1.0).toDouble();
+      final ny = (pt.dy / _canvasSize.height).clamp(0.0, 1.0).toDouble();
+      final underStroke = activeImg != null
+          ? await RasterOps.isPixelTransparent(activeImg, nx, ny)
+          : true;
 
-    // Universal standalone rule: by default Bucket ONLY inspects the active layer
-    // so shapes/opacity on other layers NEVER interfere with filling this layer.
-    ui.Image sourceImg;
-    var shouldDisposeSource = false;
-    if (_bucketActiveLayerOnly) {
-      if (activeImg == null) {
-        _pushUndo();
-        await _commitPathToActiveLayer(
-          Path()..addRect(Offset.zero & _canvasSize),
-          Paint()
-            ..color = _brushColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble())
-            ..style = PaintingStyle.fill,
-        );
+      // Universal standalone rule: by default Bucket ONLY inspects the active layer
+      // so shapes/opacity on other layers NEVER interfere with filling this layer.
+      ui.Image sourceImg;
+      var shouldDisposeSource = false;
+      if (_bucketActiveLayerOnly) {
+        if (activeImg == null) {
+          _pushUndo();
+          await _commitPathToActiveLayer(
+            Path()..addRect(Offset.zero & _canvasSize),
+            Paint()
+              ..color = _brushColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble())
+              ..style = PaintingStyle.fill,
+          );
+          return;
+        }
+        sourceImg = activeImg;
+      } else {
+        sourceImg = await _flattenCanvas(includeBg: true);
+        shouldDisposeSource = true;
+      }
+
+      // Analyze at FULL native canvas resolution (capped at 2048px for RAM safety).
+      final raster = await RasterOps.rasterizeForAnalysis(sourceImg, maxSide: 2048);
+      if (shouldDisposeSource) sourceImg.dispose();
+      if (!mounted) return;
+
+      final sx = (nx * raster.width).floor().clamp(0, raster.width - 1).toInt();
+      final sy = (ny * raster.height).floor().clamp(0, raster.height - 1).toInt();
+
+      final fillColor = _brushColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble());
+      final fillR = (fillColor.r * 255.0).round().clamp(0, 255).toInt();
+      final fillG = (fillColor.g * 255.0).round().clamp(0, 255).toInt();
+      final fillB = (fillColor.b * 255.0).round().clamp(0, 255).toInt();
+      final fillA = (fillColor.a * 255.0).round().clamp(0, 255).toInt();
+
+      final result = await RasterOps.computeBucketFillPixelsAsync(
+        rgba: raster.rgba,
+        width: raster.width,
+        height: raster.height,
+        startX: sx,
+        startY: sy,
+        tolerance: _bucketTolerance,
+        expandPx: _bucketExpandPx,
+        gapRecognition: _bucketGapRecognition,
+        smartEdge: true,
+        underStroke: underStroke && !activeLayer.alphaLock,
+        fillR: fillR,
+        fillG: fillG,
+        fillB: fillB,
+        fillA: fillA,
+      );
+      if (result == null || !mounted) return;
+
+      final fillImg = await RasterOps.decodeRgbaToImage(
+        result.rgba,
+        result.width,
+        result.height,
+      );
+      if (!mounted) {
+        fillImg.dispose();
         return;
       }
-      sourceImg = activeImg;
-    } else {
-      sourceImg = await _flattenCanvas(includeBg: true);
-      shouldDisposeSource = true;
+
+      final w = _canvasSize.width.round();
+      final h = _canvasSize.height.round();
+      final scaleX = _canvasSize.width / result.analysisWidth;
+      final scaleY = _canvasSize.height / result.analysisHeight;
+      final dstRect = Rect.fromLTWH(
+        result.offsetX * scaleX,
+        result.offsetY * scaleY,
+        result.width * scaleX,
+        result.height * scaleY,
+      );
+      final srcRect = Rect.fromLTWH(
+        0,
+        0,
+        result.width.toDouble(),
+        result.height.toDouble(),
+      );
+
+      final rec = ui.PictureRecorder();
+      final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+      if (activeImg != null) {
+        c.drawImage(activeImg, Offset.zero, Paint());
+      }
+      if (_selectionClipPath != null) {
+        c.save();
+        c.clipPath(_selectionClipPath!);
+      }
+      final blend = activeLayer.alphaLock
+          ? ui.BlendMode.srcATop
+          : (underStroke ? ui.BlendMode.dstOver : ui.BlendMode.srcOver);
+      c.drawImageRect(
+        fillImg,
+        srcRect,
+        dstRect,
+        Paint()
+          ..blendMode = blend
+          ..filterQuality = FilterQuality.medium
+          ..isAntiAlias = true,
+      );
+      if (_selectionClipPath != null) c.restore();
+
+      final pic = rec.endRecording();
+      final updated = await pic.toImage(w, h);
+      pic.dispose();
+      fillImg.dispose();
+      if (!mounted) {
+        updated.dispose();
+        return;
+      }
+
+      _pushUndo();
+      setState(() {
+        _layers[_activeLayerIdx] = activeLayer.copyMeta()..image = updated;
+      });
+    } finally {
+      _bucketBusy = false;
     }
-
-    final raster = await RasterOps.rasterizeForAnalysis(sourceImg, maxSide: 780);
-    if (shouldDisposeSource) sourceImg.dispose();
-    if (!mounted) return;
-
-    final sx = (nx * raster.width).floor().clamp(0, raster.width - 1).toInt();
-    final sy = (ny * raster.height).floor().clamp(0, raster.height - 1).toInt();
-
-    final mask = RasterOps.computeFloodMask(
-      rgba: raster.rgba,
-      width: raster.width,
-      height: raster.height,
-      startX: sx,
-      startY: sy,
-      tolerance: _bucketTolerance,
-      expandPx: _bucketExpandPx,
-      gapRecognition: _bucketGapRecognition,
-      smartEdge: true,
-      fringeBleed: underStroke ? 2 : 1,
-    );
-
-    final scaleX = _canvasSize.width / raster.width;
-    final scaleY = _canvasSize.height / raster.height;
-    final fillPath = RasterOps.maskToFillPath(
-      mask: mask,
-      maskWidth: raster.width,
-      maskHeight: raster.height,
-      scaleX: scaleX,
-      scaleY: scaleY,
-    );
-
-    _pushUndo();
-    await _commitPathToActiveLayer(
-      fillPath,
-      Paint()
-        ..color = _brushColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble())
-        ..style = PaintingStyle.fill
-        ..isAntiAlias = false
-        ..blendMode = (underStroke && !_activeLayer.alphaLock)
-            ? ui.BlendMode.dstOver
-            : ui.BlendMode.srcOver,
-    );
   }
 
   Future<void> _prepareBlurSnapshot() async {
