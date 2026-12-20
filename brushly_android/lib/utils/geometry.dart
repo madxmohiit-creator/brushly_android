@@ -65,22 +65,156 @@ class GeometryUtils {
     final active = settings.forceFade || brushTaper > 0.05;
     if (!active) return 1.0;
     final startFrac = settings.forceFade
-        ? (settings.fadeStart / 100.0) * 0.45
-        : brushTaper * 0.25;
+        ? (settings.fadeStart / 100.0) * 0.48
+        : brushTaper * 0.28;
     final endFrac = settings.forceFade
-        ? (settings.fadeEnd / 100.0) * 0.45
-        : brushTaper * 0.25;
+        ? (settings.fadeEnd / 100.0) * 0.48
+        : brushTaper * 0.28;
 
+    final minWidth = settings.fadeShape == FadeShape.sharp ? 0.02 : 0.08;
     var factor = 1.0;
     if (startFrac > 0.001 && u < startFrac) {
-      factor = (u / startFrac).clamp(0.08, 1.0).toDouble();
+      factor = (u / startFrac).clamp(0.0, 1.0).toDouble();
     } else if (endFrac > 0.001 && u > 1.0 - endFrac) {
-      factor = ((1.0 - u) / endFrac).clamp(0.08, 1.0).toDouble();
+      factor = ((1.0 - u) / endFrac).clamp(0.0, 1.0).toDouble();
     }
     if (settings.fadeShape == FadeShape.rounded) {
-      return math.sqrt(factor);
+      factor = math.sqrt(factor);
     }
-    return factor;
+    return minWidth + (1.0 - minWidth) * factor;
+  }
+
+  /// Builds a variable-width filled polygon [Path] with silky tapered start/end tips
+  /// (same ribbon outline geometry used by variable-width ink engines).
+  static Path buildTaperedStrokePath(
+    List<Offset> rawPts, {
+    required double brushSize,
+    required StabilizerSettings settings,
+    double brushTaper = 0.0,
+  }) {
+    final path = Path();
+    if (rawPts.isEmpty) return path;
+
+    // Filter near-duplicate consecutive points so normals never become degenerate/NaN.
+    final pts = <Offset>[rawPts.first];
+    for (var i = 1; i < rawPts.length; i++) {
+      if ((rawPts[i] - pts.last).distance >= 0.75) {
+        pts.add(rawPts[i]);
+      }
+    }
+    if (pts.length < 2) {
+      final r = math.max(1.0, brushSize * 0.5);
+      path.addOval(Rect.fromCircle(center: pts.first, radius: r));
+      return path;
+    }
+
+    // Cumulative arc length along the stroke.
+    final cumLen = List<double>.filled(pts.length, 0.0);
+    for (var i = 1; i < pts.length; i++) {
+      cumLen[i] = cumLen[i - 1] + (pts[i] - pts[i - 1]).distance;
+    }
+    final totalLen = cumLen.last;
+    if (totalLen < 1.0) {
+      final r = math.max(1.0, brushSize * 0.5);
+      path.addOval(Rect.fromCircle(center: pts.first, radius: r));
+      return path;
+    }
+
+    final left = <Offset>[];
+    final right = <Offset>[];
+    var lastNx = 0.0;
+    var lastNy = -1.0;
+
+    for (var i = 0; i < pts.length; i++) {
+      final prev = i == 0 ? pts[0] : pts[i - 1];
+      final next = i == pts.length - 1 ? pts[i] : pts[i + 1];
+      final dx = next.dx - prev.dx;
+      final dy = next.dy - prev.dy;
+      final len = math.sqrt(dx * dx + dy * dy);
+      double nx = lastNx;
+      double ny = lastNy;
+      if (len > 1e-4) {
+        nx = -dy / len;
+        ny = dx / len;
+        lastNx = nx;
+        lastNy = ny;
+      }
+
+      final u = (cumLen[i] / totalLen).clamp(0.0, 1.0).toDouble();
+      final hw = math.max(0.35, (brushSize * 0.5) * fadeFactor(u, settings, brushTaper));
+      left.add(Offset(pts[i].dx + nx * hw, pts[i].dy + ny * hw));
+      right.add(Offset(pts[i].dx - nx * hw, pts[i].dy - ny * hw));
+    }
+
+    // Trace closed outline: left edge forward -> tip -> right edge backward -> start cap.
+    path.moveTo(left.first.dx, left.first.dy);
+    if (settings.smoothEdges && left.length > 2) {
+      for (var i = 1; i < left.length - 1; i++) {
+        final mid = Offset(
+          (left[i].dx + left[i + 1].dx) * 0.5,
+          (left[i].dy + left[i + 1].dy) * 0.5,
+        );
+        path.quadraticBezierTo(left[i].dx, left[i].dy, mid.dx, mid.dy);
+      }
+      path.lineTo(left.last.dx, left.last.dy);
+    } else {
+      for (var i = 1; i < left.length; i++) {
+        path.lineTo(left[i].dx, left[i].dy);
+      }
+    }
+
+    // End tip (rounded curve vs sharp calligraphic point)
+    if (settings.fadeShape == FadeShape.rounded) {
+      final tipDx = pts.last.dx - pts[pts.length - 2].dx;
+      final tipDy = pts.last.dy - pts[pts.length - 2].dy;
+      final tipLen = math.sqrt(tipDx * tipDx + tipDy * tipDy);
+      final endRad = (left.last - right.last).distance * 0.5;
+      final ext = tipLen > 1e-4
+          ? Offset(
+              pts.last.dx + (tipDx / tipLen) * endRad,
+              pts.last.dy + (tipDy / tipLen) * endRad,
+            )
+          : pts.last;
+      path.quadraticBezierTo(ext.dx, ext.dy, right.last.dx, right.last.dy);
+    } else {
+      path.lineTo(pts.last.dx, pts.last.dy);
+      path.lineTo(right.last.dx, right.last.dy);
+    }
+
+    if (settings.smoothEdges && right.length > 2) {
+      for (var i = right.length - 2; i >= 1; i--) {
+        final mid = Offset(
+          (right[i].dx + right[i - 1].dx) * 0.5,
+          (right[i].dy + right[i - 1].dy) * 0.5,
+        );
+        path.quadraticBezierTo(right[i].dx, right[i].dy, mid.dx, mid.dy);
+      }
+      path.lineTo(right.first.dx, right.first.dy);
+    } else {
+      for (var i = right.length - 2; i >= 0; i--) {
+        path.lineTo(right[i].dx, right[i].dy);
+      }
+    }
+
+    // Start cap (rounded curve vs sharp calligraphic point)
+    if (settings.fadeShape == FadeShape.rounded) {
+      final startDx = pts[0].dx - pts[1].dx;
+      final startDy = pts[0].dy - pts[1].dy;
+      final startLen = math.sqrt(startDx * startDx + startDy * startDy);
+      final startRad = (left.first - right.first).distance * 0.5;
+      final ext = startLen > 1e-4
+          ? Offset(
+              pts.first.dx + (startDx / startLen) * startRad,
+              pts.first.dy + (startDy / startLen) * startRad,
+            )
+          : pts.first;
+      path.quadraticBezierTo(ext.dx, ext.dy, left.first.dx, left.first.dy);
+    } else {
+      path.lineTo(pts.first.dx, pts.first.dy);
+    }
+
+    path.close();
+    return path;
   }
 
   /// Snaps a point mathematically onto the active drawing ruler.

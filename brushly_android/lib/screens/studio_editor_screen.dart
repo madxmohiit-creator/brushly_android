@@ -125,6 +125,13 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
           _activeTool == StudioTool.eraser ||
           _activeTool == StudioTool.specialPen);
 
+  bool get _taperApplies =>
+      !_shapeApplies &&
+      _stabilizer.forceFade &&
+      (_activeTool == StudioTool.brush ||
+          _activeTool == StudioTool.eraser ||
+          _activeTool == StudioTool.specialPen);
+
   @override
   void initState() {
     super.initState();
@@ -338,7 +345,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
               : _brushColor.withValues(
                   alpha: (_brushOpacity * _activeBrush.opacity).clamp(0.05, 1.0).toDouble(),
                 )
-      ..style = PaintingStyle.stroke
+      ..style = _taperApplies ? PaintingStyle.fill : PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
       ..strokeWidth = _brushSize
@@ -603,7 +610,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     if (_stabilizer.method == StabilizerMethod.after) {
       pts = GeometryUtils.smoothStrokeAfter(pts, _stabilizer.constant);
     }
-    if (_smartShape.enabled && _activeTool == StudioTool.brush) {
+    if (_smartShape.enabled && _activeTool == StudioTool.brush && !_taperApplies) {
       final smart = GeometryUtils.recognizeSmartShape(pts, _smartShape.tolerance);
       if (smart != null) return smart;
     }
@@ -632,11 +639,23 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
           )[copyIdx],
         );
       }
-      GeometryUtils.appendPolylineToPath(
-        combined,
-        copyPts,
-        smoothEdges: _stabilizer.smoothEdges,
-      );
+      if (_taperApplies) {
+        combined.addPath(
+          GeometryUtils.buildTaperedStrokePath(
+            copyPts,
+            brushSize: _brushSize,
+            settings: _stabilizer,
+            brushTaper: _activeBrush.taper,
+          ),
+          Offset.zero,
+        );
+      } else {
+        GeometryUtils.appendPolylineToPath(
+          combined,
+          copyPts,
+          smoothEdges: _stabilizer.smoothEdges,
+        );
+      }
     }
     return combined;
   }
@@ -1316,6 +1335,40 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                               ),
                             ],
                           ),
+                        ),
+                      ),
+                    ),
+
+                  // Upper-left Done button when Lasso or Magic Wand is active
+                  if (_activeTool == StudioTool.lasso || _activeTool == StudioTool.magicWand)
+                    Positioned(
+                      top: _uiCollapsed ? 12 : 66,
+                      left: 10,
+                      child: BrushlyTip(
+                        title: 'Done Selecting',
+                        description: 'Exits ${_activeTool.label} and returns to Brush while keeping your selected area active.',
+                        preferBelow: true,
+                        child: FilledButton.icon(
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            elevation: 4,
+                          ),
+                          onPressed: () {
+                            final hadSelection = _selectionDisplayPath != null;
+                            _setActiveTool(StudioTool.brush);
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  hadSelection
+                                      ? 'Selection ready — drawing stays inside the selected area.'
+                                      : 'Exited selection tool.',
+                                ),
+                                duration: const Duration(milliseconds: 1400),
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.check, size: 18),
+                          label: const Text('Done', style: TextStyle(fontWeight: FontWeight.w700)),
                         ),
                       ),
                     ),
@@ -2052,30 +2105,42 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   void _openStabilizerSheet() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (_) => StatefulBuilder(
         builder: (ctx, setS) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Stabilizer', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                const Text('Stabilizer & Taper', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
                 const SizedBox(height: 8),
-                SegmentedButton<StabilizerMethod>(
-                  segments: const [
-                    ButtonSegment(value: StabilizerMethod.realTime, label: Text('Real Time')),
-                    ButtonSegment(value: StabilizerMethod.after, label: Text('After')),
-                  ],
-                  selected: {_stabilizer.method},
-                  onSelectionChanged: (s) {
-                    setState(() => _stabilizer.method = s.first);
-                    setS(() {});
-                  },
+                BrushlyTip(
+                  title: 'Stabilizer Method',
+                  description: 'Real Time smooths while drawing; After smooths once you lift your finger.',
+                  child: SegmentedButton<StabilizerMethod>(
+                    segments: const [
+                      ButtonSegment(value: StabilizerMethod.realTime, label: Text('Real Time')),
+                      ButtonSegment(value: StabilizerMethod.after, label: Text('After')),
+                    ],
+                    selected: {_stabilizer.method},
+                    onSelectionChanged: (s) {
+                      setState(() => _stabilizer.method = s.first);
+                      setS(() {});
+                    },
+                  ),
                 ),
                 Row(
                   children: [
-                    Text('Constant ${_stabilizer.constant}'),
+                    SizedBox(
+                      width: 88,
+                      child: BrushlyTip(
+                        title: 'Stabilizer Strength',
+                        description: 'Higher values reduce shaky hand jitter more strongly.',
+                        child: Text('Constant ${_stabilizer.constant}'),
+                      ),
+                    ),
                     Expanded(
                       child: Slider(
                         min: 0,
@@ -2090,35 +2155,89 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                   ],
                 ),
                 const Divider(),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Smooth Edges'),
-                  subtitle: const Text('Silky anti-aliased quadratic curves'),
-                  value: _stabilizer.smoothEdges,
-                  onChanged: (v) {
-                    setState(() => _stabilizer.smoothEdges = v);
-                    setS(() {});
-                  },
+                BrushlyTip(
+                  title: 'Smooth Edges',
+                  description: 'Uses quadratic Bezier curves and anti-aliasing for silky smooth edges.',
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Smooth Edges'),
+                    subtitle: const Text('Silky anti-aliased quadratic curves'),
+                    value: _stabilizer.smoothEdges,
+                    onChanged: (v) {
+                      setState(() => _stabilizer.smoothEdges = v);
+                      setS(() {});
+                    },
+                  ),
                 ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Force Fade Taper'),
-                  value: _stabilizer.forceFade,
-                  onChanged: (v) {
-                    setState(() => _stabilizer.forceFade = v);
-                    setS(() {});
-                  },
+                BrushlyTip(
+                  title: 'Force Fade Taper',
+                  description: 'Narrows the start and end of every stroke into a smooth tapered tip.',
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Force Fade Taper'),
+                    subtitle: const Text('Tapers stroke thickness at start & end'),
+                    value: _stabilizer.forceFade,
+                    onChanged: (v) {
+                      setState(() => _stabilizer.forceFade = v);
+                      setS(() {});
+                    },
+                  ),
                 ),
-                SegmentedButton<FadeShape>(
-                  segments: const [
-                    ButtonSegment(value: FadeShape.rounded, label: Text('Rounded Taper')),
-                    ButtonSegment(value: FadeShape.sharp, label: Text('Sharp Taper')),
-                  ],
-                  selected: {_stabilizer.fadeShape},
-                  onSelectionChanged: (s) {
-                    setState(() => _stabilizer.fadeShape = s.first);
-                    setS(() {});
-                  },
+                if (_stabilizer.forceFade) ...[
+                  Row(
+                    children: [
+                      SizedBox(
+                        width: 88,
+                        child: Text('Start ${_stabilizer.fadeStart}%', style: const TextStyle(fontSize: 13)),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          min: 0,
+                          max: 100,
+                          value: _stabilizer.fadeStart.toDouble(),
+                          onChanged: (v) {
+                            setState(() => _stabilizer.fadeStart = v.round());
+                            setS(() {});
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                  Row(
+                    children: [
+                      SizedBox(
+                        width: 88,
+                        child: Text('End ${_stabilizer.fadeEnd}%', style: const TextStyle(fontSize: 13)),
+                      ),
+                      Expanded(
+                        child: Slider(
+                          min: 0,
+                          max: 100,
+                          value: _stabilizer.fadeEnd.toDouble(),
+                          onChanged: (v) {
+                            setState(() => _stabilizer.fadeEnd = v.round());
+                            setS(() {});
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 6),
+                BrushlyTip(
+                  title: 'Taper Tip Shape',
+                  description: 'Rounded Taper gives soft brush ends; Sharp Taper gives crisp ink points.',
+                  child: SegmentedButton<FadeShape>(
+                    segments: const [
+                      ButtonSegment(value: FadeShape.rounded, label: Text('Rounded Taper')),
+                      ButtonSegment(value: FadeShape.sharp, label: Text('Sharp Taper')),
+                    ],
+                    selected: {_stabilizer.fadeShape},
+                    onSelectionChanged: (s) {
+                      setState(() => _stabilizer.fadeShape = s.first);
+                      setS(() {});
+                    },
+                  ),
                 ),
               ],
             ),
