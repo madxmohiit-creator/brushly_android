@@ -1,4 +1,4 @@
-package com.example.brushly
+package com.anshullabs.brushly
 
 import android.content.ContentValues
 import android.os.Build

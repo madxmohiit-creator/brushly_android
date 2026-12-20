@@ -327,7 +327,7 @@ class MangaSettings {
 
 class SmartShapeSettings {
   SmartShapeSettings({
-    this.enabled = true,
+    this.enabled = false,
     this.tolerance = 0.65,
     this.filled = false,
     this.cornerRadius = 24,

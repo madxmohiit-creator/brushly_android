@@ -52,7 +52,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   Color _brushColor = const Color(0xFF111827);
   final List<int> _palette = List.of(kDefaultPalette);
   double _brushSize = 8;
+  double _eraserSize = 20;
   double _brushOpacity = 1.0;
+  bool _disableTaps = false;
 
   CanvasBgMode _bgMode = CanvasBgMode.white;
   ZoomDisplayMode _zoomDisplay = ZoomDisplayMode.smooth;
@@ -128,6 +130,18 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       (_activeTool == StudioTool.brush ||
           _activeTool == StudioTool.eraser ||
           _activeTool == StudioTool.specialPen);
+
+  bool get _isEraserMode => _activeTool == StudioTool.eraser;
+
+  double get _activeStrokeSize => _isEraserMode ? _eraserSize : _brushSize;
+
+  set _activeStrokeSize(double v) {
+    if (_isEraserMode) {
+      _eraserSize = v;
+    } else {
+      _brushSize = v;
+    }
+  }
 
   bool get _taperApplies =>
       !_shapeApplies &&
@@ -353,15 +367,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       ..style = _taperApplies ? PaintingStyle.fill : PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
-      ..strokeWidth = _brushSize
+      ..strokeWidth = _activeStrokeSize
       ..blendMode = isEraser ? ui.BlendMode.clear : ui.BlendMode.srcOver;
 
     if (isBlur) {
-      p.strokeWidth = math.max(1.5, _brushSize * 0.14);
+      p.strokeWidth = math.max(1.5, _activeStrokeSize * 0.14);
     } else if (_activeBrush.hardness < 0.65 && !isEraser) {
       p.maskFilter = MaskFilter.blur(
         BlurStyle.normal,
-        (1.0 - _activeBrush.hardness) * (_brushSize * 0.35),
+        (1.0 - _activeBrush.hardness) * (_activeStrokeSize * 0.35),
       );
     }
     return p;
@@ -405,14 +419,57 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
   Future<void> _onCanvasTapUp(TapUpDetails d) async {
     if (_pendingText != null) return;
-    final pt = _clampToCanvas(d.localPosition);
+    final raw = _clampToCanvas(d.localPosition);
+    final pt = _grid.snap
+        ? Offset(
+            (raw.dx / _grid.spacing).round() * _grid.spacing,
+            (raw.dy / _grid.spacing).round() * _grid.spacing,
+          )
+        : raw;
     if (_activeTool == StudioTool.magicWand) {
       await _runMagicWandAt(pt);
     } else if (_activeTool == StudioTool.bucket) {
       await _runBucketFillAt(pt);
     } else if (_activeTool == StudioTool.eyedropper && _eyedropperActive) {
       _finishEyedropper();
+    } else if (!_disableTaps &&
+        !_shapeApplies &&
+        (_activeTool == StudioTool.brush ||
+            _activeTool == StudioTool.eraser ||
+            _activeTool == StudioTool.specialPen)) {
+      await _stampTapDot(pt);
     }
+  }
+
+  Future<void> _stampTapDot(Offset pt) async {
+    final radius = math.max(0.75, _activeStrokeSize * 0.5);
+    final copies = GeometryUtils.expandSymmetry(
+      pt,
+      _symmetryMode,
+      _canvasSize,
+      radialDivisions: _radialDivisions,
+    );
+    final dotPath = Path();
+    for (final c in copies) {
+      dotPath.addOval(Rect.fromCircle(center: c, radius: radius));
+    }
+    final paint = Paint()
+      ..isAntiAlias = _stabilizer.smoothEdges
+      ..style = PaintingStyle.fill
+      ..blendMode = _isEraserMode ? ui.BlendMode.clear : ui.BlendMode.srcOver
+      ..color = _isEraserMode
+          ? Colors.transparent
+          : _brushColor.withValues(
+              alpha: (_brushOpacity * _activeBrush.opacity).clamp(0.05, 1.0).toDouble(),
+            );
+    if (_activeBrush.hardness < 0.65 && !_isEraserMode) {
+      paint.maskFilter = MaskFilter.blur(
+        BlurStyle.normal,
+        (1.0 - _activeBrush.hardness) * (_activeStrokeSize * 0.35),
+      );
+    }
+    _pushUndo();
+    await _commitPathToActiveLayer(dotPath, paint);
   }
 
   Future<void> _onCanvasTapDown(TapDownDetails d) async {
@@ -668,7 +725,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
         combined.addPath(
           GeometryUtils.buildTaperedStrokePath(
             copyPts,
-            brushSize: _brushSize,
+            brushSize: _activeStrokeSize,
             settings: _stabilizer,
             brushTaper: _activeBrush.taper,
             timestampsMs: timestampsMs,
@@ -835,7 +892,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
     // Sample composite background + visible layers so blur always softens what's underneath
     final source = await _flattenCanvas(includeBg: true);
-    final sigma = (_brushSize * 0.25).clamp(2.5, 18.0).toDouble();
+    final sigma = (_activeStrokeSize * 0.25).clamp(2.5, 18.0).toDouble();
     final rec = ui.PictureRecorder();
     final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
     c.drawImage(
@@ -878,11 +935,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
         ..style = PaintingStyle.stroke
         ..strokeCap = StrokeCap.round
         ..strokeJoin = StrokeJoin.round
-        ..strokeWidth = _brushSize
+        ..strokeWidth = _activeStrokeSize
         ..isAntiAlias = true
         ..maskFilter = MaskFilter.blur(
           BlurStyle.normal,
-          math.max(2.0, _brushSize * 0.16),
+          math.max(2.0, _activeStrokeSize * 0.16),
         );
       c.drawPath(strokePath, maskPaint);
       c.drawImage(
@@ -1477,89 +1534,96 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                   Row(
                                     children: [
                                       BrushlyTip(
-                                        title: 'Brush Size',
-                                        description: 'Controls the stroke width in pixels for Brush, Eraser, and Blur.',
+                                        title: _isEraserMode ? 'Eraser Size' : 'Brush Size',
+                                        description: _isEraserMode
+                                            ? 'Independent eraser width in pixels (does not change brush size).'
+                                            : 'Independent stroke width in pixels for Brush and Blur (does not change eraser size).',
                                         child: SizedBox(
                                           width: 44,
                                           child: Text(
-                                            '${_brushSize.round()}px',
+                                            '${_activeStrokeSize.round()}px',
                                             style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
                                           ),
                                         ),
                                       ),
                                       BrushlyTip(
-                                        title: 'Smaller Brush',
-                                        description: 'Decreases brush size by 2px.',
+                                        title: _isEraserMode ? 'Smaller Eraser' : 'Smaller Brush',
+                                        description: _isEraserMode
+                                            ? 'Decreases eraser size by 2px.'
+                                            : 'Decreases brush size by 2px.',
                                         child: IconButton(
                                           iconSize: 18,
                                           visualDensity: VisualDensity.compact,
                                           icon: const Icon(Icons.remove_circle_outline),
-                                          onPressed: () => setState(() => _brushSize = (_brushSize - 2).clamp(1.0, 200.0).toDouble()),
+                                          onPressed: () => setState(() => _activeStrokeSize = (_activeStrokeSize - 2).clamp(1.0, 200.0).toDouble()),
                                         ),
                                       ),
                                       Expanded(
                                         child: Slider(
-                                          value: _brushSize.clamp(1.0, 200.0).toDouble(),
+                                          value: _activeStrokeSize.clamp(1.0, 200.0).toDouble(),
                                           min: 1,
                                           max: 200,
-                                          onChanged: (v) => setState(() => _brushSize = v),
+                                          onChanged: (v) => setState(() => _activeStrokeSize = v),
                                         ),
                                       ),
                                       BrushlyTip(
-                                        title: 'Larger Brush',
-                                        description: 'Increases brush size by 2px.',
+                                        title: _isEraserMode ? 'Larger Eraser' : 'Larger Brush',
+                                        description: _isEraserMode
+                                            ? 'Increases eraser size by 2px.'
+                                            : 'Increases brush size by 2px.',
                                         child: IconButton(
                                           iconSize: 18,
                                           visualDensity: VisualDensity.compact,
                                           icon: const Icon(Icons.add_circle_outline),
-                                          onPressed: () => setState(() => _brushSize = (_brushSize + 2).clamp(1.0, 200.0).toDouble()),
+                                          onPressed: () => setState(() => _activeStrokeSize = (_activeStrokeSize + 2).clamp(1.0, 200.0).toDouble()),
                                         ),
                                       ),
                                     ],
                                   ),
-                                  Row(
-                                    children: [
-                                      BrushlyTip(
-                                        title: 'Opacity',
-                                        description: 'Controls how solid or see-through your brush, bucket fill, or blur stroke is.',
-                                        child: SizedBox(
-                                          width: 44,
-                                          child: Text(
-                                            '${(_brushOpacity * 100).round()}%',
-                                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                  if (!_isEraserMode)
+                                    Row(
+                                      children: [
+                                        BrushlyTip(
+                                          title: 'Opacity',
+                                          description: 'Controls how solid or see-through your brush, bucket fill, or blur stroke is.',
+                                          child: SizedBox(
+                                            width: 44,
+                                            child: Text(
+                                              '${(_brushOpacity * 100).round()}%',
+                                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                            ),
                                           ),
                                         ),
-                                      ),
-                                      BrushlyTip(
-                                        title: 'Lower Opacity',
-                                        description: 'Reduces tool opacity by 5%.',
-                                        child: IconButton(
-                                          iconSize: 18,
-                                          visualDensity: VisualDensity.compact,
-                                          icon: const Icon(Icons.remove_circle_outline),
-                                          onPressed: () => setState(() => _brushOpacity = (_brushOpacity - 0.05).clamp(0.05, 1.0).toDouble()),
+                                        BrushlyTip(
+                                          title: 'Lower Opacity',
+                                          description: 'Reduces tool opacity by 5%.',
+                                          child: IconButton(
+                                            iconSize: 18,
+                                            visualDensity: VisualDensity.compact,
+                                            icon: const Icon(Icons.remove_circle_outline),
+                                            onPressed: () => setState(() => _brushOpacity = (_brushOpacity - 0.05).clamp(0.05, 1.0).toDouble()),
+                                          ),
                                         ),
-                                      ),
-                                      Expanded(
-                                        child: Slider(
-                                          value: _brushOpacity.clamp(0.05, 1.0).toDouble(),
-                                          min: 0.05,
-                                          max: 1,
-                                          onChanged: (v) => setState(() => _brushOpacity = v),
+                                        Expanded(
+                                          child: Slider(
+                                            value: _brushOpacity.clamp(0.05, 1.0).toDouble(),
+                                            min: 0.05,
+                                            max: 1,
+                                            onChanged: (v) => setState(() => _brushOpacity = v),
+                                          ),
                                         ),
-                                      ),
-                                      BrushlyTip(
-                                        title: 'Higher Opacity',
-                                        description: 'Increases tool opacity by 5%.',
-                                        child: IconButton(
-                                          iconSize: 18,
-                                          visualDensity: VisualDensity.compact,
-                                          icon: const Icon(Icons.add_circle_outline),
-                                          onPressed: () => setState(() => _brushOpacity = (_brushOpacity + 0.05).clamp(0.05, 1.0).toDouble()),
+                                        BrushlyTip(
+                                          title: 'Higher Opacity',
+                                          description: 'Increases tool opacity by 5%.',
+                                          child: IconButton(
+                                            iconSize: 18,
+                                            visualDensity: VisualDensity.compact,
+                                            icon: const Icon(Icons.add_circle_outline),
+                                            onPressed: () => setState(() => _brushOpacity = (_brushOpacity + 0.05).clamp(0.05, 1.0).toDouble()),
+                                          ),
                                         ),
-                                      ),
-                                    ],
-                                  ),
+                                      ],
+                                    ),
                                 ],
                               ),
                             ),
@@ -1613,7 +1677,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                       ),
                                       alignment: Alignment.center,
                                       child: Text(
-                                        '${_brushSize.round()}',
+                                        '${_activeStrokeSize.round()}',
                                         style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
                                       ),
                                     ),
@@ -2029,6 +2093,19 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                     setS(() {});
                   },
                 ),
+                BrushlyTip(
+                  title: 'Disable Taps',
+                  description: 'When enabled, single taps on the canvas will not place brush or eraser dots.',
+                  child: SwitchListTile(
+                    title: const Text('Disable Taps'),
+                    subtitle: const Text('Ignore single taps so resting fingers never leave dots'),
+                    value: _disableTaps,
+                    onChanged: (v) {
+                      setState(() => _disableTaps = v);
+                      setS(() {});
+                    },
+                  ),
+                ),
                 const SizedBox(height: 8),
                 SegmentedButton<ZoomDisplayMode>(
                   segments: const [
@@ -2225,6 +2302,20 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                     value: _stabilizer.smoothEdges,
                     onChanged: (v) {
                       setState(() => _stabilizer.smoothEdges = v);
+                      setS(() {});
+                    },
+                  ),
+                ),
+                BrushlyTip(
+                  title: 'Disable Taps',
+                  description: 'When enabled, single taps on the canvas will not place brush or eraser dots.',
+                  child: SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Disable Taps'),
+                    subtitle: const Text('Ignore single taps so resting fingers never leave dots'),
+                    value: _disableTaps,
+                    onChanged: (v) {
+                      setState(() => _disableTaps = v);
                       setS(() {});
                     },
                   ),
