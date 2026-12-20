@@ -44,11 +44,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   final List<List<StudioLayer>> _undoStack = [];
   final List<List<StudioLayer>> _redoStack = [];
 
-  List<BrushPreset> _brushes = List.of(kDefaultBrushes);
+  final List<BrushPreset> _brushes = List.of(kDefaultBrushes);
   BrushPreset _activeBrush = kDefaultBrushes.first;
   StudioTool _activeTool = StudioTool.brush;
   Color _brushColor = const Color(0xFF111827);
-  List<int> _palette = List.of(kDefaultPalette);
+  final List<int> _palette = List.of(kDefaultPalette);
   double _brushSize = 8;
   double _brushOpacity = 1.0;
 
@@ -67,9 +67,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
   ShapeToolMode _shapeMode = ShapeToolMode.off;
   RulerMode _rulerMode = RulerMode.off;
-  Color _rulerColor = Colors.redAccent;
+  final Color _rulerColor = Colors.redAccent;
   SymmetryMode _symmetryMode = SymmetryMode.off;
-  Color _symmetryColor = Colors.blueAccent;
+  final Color _symmetryColor = Colors.blueAccent;
   int _radialDivisions = 8;
   double _straightAngleRad = 0;
 

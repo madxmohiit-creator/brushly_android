@@ -151,7 +151,7 @@ class _BrushLibrarySheetState extends State<BrushLibrarySheet> {
                   child: ListView.separated(
                     scrollDirection: Axis.horizontal,
                     itemCount: kBrushCategories.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 6),
+                    separatorBuilder: (_, _) => const SizedBox(width: 6),
                     itemBuilder: (_, idx) {
                       final cat = kBrushCategories[idx];
                       final active = cat == _category;
@@ -177,7 +177,7 @@ class _BrushLibrarySheetState extends State<BrushLibrarySheet> {
                       : ListView.separated(
                           controller: controller,
                           itemCount: filtered.length,
-                          separatorBuilder: (_, __) => const Divider(height: 1),
+                          separatorBuilder: (_, _) => const Divider(height: 1),
                           itemBuilder: (_, idx) {
                             final brush = filtered[idx];
                             final selected = brush.id == widget.activeBrush.id;

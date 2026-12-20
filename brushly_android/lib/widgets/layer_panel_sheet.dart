@@ -102,10 +102,9 @@ class LayerPanelSheet extends StatelessWidget {
                 child: ReorderableListView.builder(
                   scrollController: controller,
                   itemCount: layers.length,
-                  onReorder: (oldVis, newVis) {
+                  onReorderItem: (oldVis, newVis) {
                     final oldIdx = layers.length - 1 - oldVis;
-                    var adjNew = newVis > oldVis ? newVis - 1 : newVis;
-                    final newIdx = layers.length - 1 - adjNew;
+                    final newIdx = layers.length - 1 - newVis;
                     onReorder(oldIdx, newIdx);
                   },
                   itemBuilder: (_, visIdx) {

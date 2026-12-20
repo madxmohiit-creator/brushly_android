@@ -48,7 +48,7 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
     final r = (c.r * 255).round().toRadixString(16).padLeft(2, '0');
     final g = (c.g * 255).round().toRadixString(16).padLeft(2, '0');
     final b = (c.b * 255).round().toRadixString(16).padLeft(2, '0');
-    _hexCtrl.text = '#${r}${g}${b}'.toUpperCase();
+    _hexCtrl.text = '#$r$g$b'.toUpperCase();
   }
 
   void _emit() {
