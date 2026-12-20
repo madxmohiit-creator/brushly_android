@@ -71,6 +71,8 @@ class PendingTextOverlay {
     this.bold = true,
     this.color = const ui.Color(0xFF111827),
     this.rotation = 0,
+    this.fontFamily = 'Poppins',
+    this.isGoogleFont = false,
   });
 
   String text;
@@ -79,6 +81,8 @@ class PendingTextOverlay {
   bool bold;
   ui.Color color;
   double rotation;
+  String fontFamily;
+  bool isGoogleFont;
 }
 
 enum RulerMode {

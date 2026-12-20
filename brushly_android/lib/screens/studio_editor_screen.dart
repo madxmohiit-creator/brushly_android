@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:material_ui/material_ui.dart';
 import 'package:image_picker/image_picker.dart';
+import '../data/font_catalog.dart';
 import '../data/presets.dart';
 import '../models/studio_models.dart';
 import '../theme/brushly_theme.dart';
@@ -13,6 +14,7 @@ import '../utils/storage.dart';
 import '../widgets/brush_library_sheet.dart';
 import '../widgets/brushly_tip.dart';
 import '../widgets/color_picker_sheet.dart';
+import '../widgets/font_picker_sheet.dart';
 import '../widgets/layer_panel_sheet.dart';
 import '../widgets/pattern_painter.dart';
 import '../widgets/studio_canvas_painter.dart';
@@ -1073,14 +1075,17 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       c.save();
       c.clipPath(_selectionClipPath!);
     }
+    final textStyle = BrushlyFonts.resolveTextStyle(
+      fontFamily: overlay.fontFamily,
+      isGoogleFont: overlay.isGoogleFont,
+      color: overlay.color,
+      fontSize: overlay.fontSize,
+      bold: overlay.bold,
+    );
     final tp = TextPainter(
       text: TextSpan(
         text: overlay.text,
-        style: TextStyle(
-          color: overlay.color,
-          fontSize: overlay.fontSize,
-          fontWeight: overlay.bold ? FontWeight.w800 : FontWeight.w500,
-        ),
+        style: textStyle,
       ),
       textDirection: TextDirection.ltr,
       textAlign: TextAlign.center,
@@ -2036,10 +2041,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   void _openViewSettings() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (_) => StatefulBuilder(
         builder: (ctx, setS) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -2815,83 +2821,145 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     );
   }
 
+  void _openFontPicker({
+    required String selectedFamily,
+    required bool selectedIsGoogleFont,
+    required String previewText,
+    required ValueChanged<BrushlyFontOption> onSelect,
+  }) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => FontPickerSheet(
+        selectedFamily: selectedFamily,
+        selectedIsGoogleFont: selectedIsGoogleFont,
+        previewText: previewText,
+        onSelect: onSelect,
+      ),
+    );
+  }
+
   void _openTextModal() {
     final ctrl = TextEditingController(text: _pendingText?.text ?? '');
     var size = _pendingText?.fontSize ?? 56.0;
     var bold = _pendingText?.bold ?? true;
+    var fontFamily = _pendingText?.fontFamily ?? 'Poppins';
+    var isGoogleFont = _pendingText?.isGoogleFont ?? false;
     showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setS) => AlertDialog(
-          title: const Text('Add Text'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: ctrl,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: 'Text',
-                  helperText: 'Drag anywhere on the canvas to place after adding.',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Row(
+        builder: (ctx, setS) {
+          final currentOpt = BrushlyFonts.findByFamily(fontFamily, isGoogleFont: isGoogleFont);
+          return AlertDialog(
+            title: const Text('Add Text'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Text('Size ${size.round()}'),
-                  Expanded(
-                    child: Slider(
-                      min: 16,
-                      max: 180,
-                      value: size.clamp(16.0, 180.0).toDouble(),
-                      onChanged: (v) => setS(() => size = v),
+                  TextField(
+                    controller: ctrl,
+                    autofocus: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Text',
+                      helperText: 'Drag directly on the canvas to reposition after adding.',
+                      border: OutlineInputBorder(),
                     ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      icon: const Icon(Icons.font_download_outlined, size: 18),
+                      label: Text(
+                        '${currentOpt.label} (${currentOpt.isGoogleFont ? 'Google' : 'Offline'})',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: BrushlyFonts.resolveTextStyle(
+                          fontFamily: fontFamily,
+                          isGoogleFont: isGoogleFont,
+                          color: Theme.of(ctx).colorScheme.onSurface,
+                          fontSize: 14,
+                          bold: bold,
+                        ),
+                      ),
+                      onPressed: () {
+                        _openFontPicker(
+                          selectedFamily: fontFamily,
+                          selectedIsGoogleFont: isGoogleFont,
+                          previewText: ctrl.text,
+                          onSelect: (opt) {
+                            setS(() {
+                              fontFamily = opt.family;
+                              isGoogleFont = opt.isGoogleFont;
+                            });
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Text('Size ${size.round()}'),
+                      Expanded(
+                        child: Slider(
+                          min: 16,
+                          max: 180,
+                          value: size.clamp(16.0, 180.0).toDouble(),
+                          onChanged: (v) => setS(() => size = v),
+                        ),
+                      ),
+                    ],
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Bold'),
+                    value: bold,
+                    onChanged: (v) => setS(() => bold = v),
                   ),
                 ],
               ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Bold'),
-                value: bold,
-                onChanged: (v) => setS(() => bold = v),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+              FilledButton(
+                onPressed: () {
+                  final text = ctrl.text.trim();
+                  Navigator.of(ctx).pop();
+                  if (text.isEmpty) return;
+                  setState(() {
+                    _pendingText = PendingTextOverlay(
+                      text: text,
+                      position: Offset(_canvasSize.width / 2, _canvasSize.height / 2),
+                      fontSize: size,
+                      bold: bold,
+                      color: _brushColor,
+                      fontFamily: fontFamily,
+                      isGoogleFont: isGoogleFont,
+                    );
+                  });
+                },
+                child: const Text('Place Text'),
               ),
             ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
-            FilledButton(
-              onPressed: () {
-                final text = ctrl.text.trim();
-                Navigator.of(ctx).pop();
-                if (text.isEmpty) return;
-                setState(() {
-                  _pendingText = PendingTextOverlay(
-                    text: text,
-                    position: Offset(_canvasSize.width / 2, _canvasSize.height / 2),
-                    fontSize: size,
-                    bold: bold,
-                    color: _brushColor,
-                  );
-                });
-              },
-              child: const Text('Place Text'),
-            ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
 
   Widget _buildPendingTextCanvasOverlay(PendingTextOverlay overlay) {
+    final textStyle = BrushlyFonts.resolveTextStyle(
+      fontFamily: overlay.fontFamily,
+      isGoogleFont: overlay.isGoogleFont,
+      color: overlay.color,
+      fontSize: overlay.fontSize,
+      bold: overlay.bold,
+    );
     final tp = TextPainter(
       text: TextSpan(
         text: overlay.text,
-        style: TextStyle(
-          color: overlay.color,
-          fontSize: overlay.fontSize,
-          fontWeight: overlay.bold ? FontWeight.w800 : FontWeight.w500,
-        ),
+        style: textStyle,
       ),
       textDirection: TextDirection.ltr,
       textAlign: TextAlign.center,
@@ -2915,20 +2983,20 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
         },
         child: Transform.rotate(
           angle: overlay.rotation,
-          child: Container(
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              border: Border.all(color: Colors.blueAccent, width: 3),
-              borderRadius: BorderRadius.circular(12),
-              color: Colors.blueAccent.withValues(alpha: 0.06),
-            ),
-            child: Text(
-              overlay.text,
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                color: overlay.color,
-                fontSize: overlay.fontSize,
-                fontWeight: overlay.bold ? FontWeight.w800 : FontWeight.w500,
+          child: BrushlyTip(
+            title: 'Move Text',
+            description: 'Drag this box anywhere on the canvas before tapping Apply.',
+            child: Container(
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                border: Border.all(color: Colors.blueAccent, width: 3),
+                borderRadius: BorderRadius.circular(12),
+                color: Colors.blueAccent.withValues(alpha: 0.06),
+              ),
+              child: Text(
+                overlay.text,
+                textAlign: TextAlign.center,
+                style: textStyle,
               ),
             ),
           ),
@@ -2939,6 +3007,10 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
   Widget _buildPendingTextToolbar(PendingTextOverlay overlay) {
     final scheme = Theme.of(context).colorScheme;
+    final currentOpt = BrushlyFonts.findByFamily(
+      overlay.fontFamily,
+      isGoogleFont: overlay.isGoogleFont,
+    );
     return Material(
       color: scheme.surface.withValues(alpha: 0.96),
       elevation: 4,
@@ -2950,14 +3022,48 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
           children: [
             Row(
               children: [
-                const Icon(Icons.open_with, size: 16),
-                const SizedBox(width: 6),
-                const Expanded(
-                  child: Text(
-                    'Drag text to move',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: BrushlyTip(
+                      title: 'Select Font',
+                      description: 'Switch between offline bundled fonts and Google Fonts.',
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                        ),
+                        icon: const Icon(Icons.font_download_outlined, size: 16),
+                        label: Text(
+                          currentOpt.label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: BrushlyFonts.resolveTextStyle(
+                            fontFamily: overlay.fontFamily,
+                            isGoogleFont: overlay.isGoogleFont,
+                            color: scheme.onSurface,
+                            fontSize: 13,
+                            bold: false,
+                          ),
+                        ),
+                        onPressed: () {
+                          _openFontPicker(
+                            selectedFamily: overlay.fontFamily,
+                            selectedIsGoogleFont: overlay.isGoogleFont,
+                            previewText: overlay.text,
+                            onSelect: (opt) {
+                              setState(() {
+                                overlay.fontFamily = opt.family;
+                                overlay.isGoogleFont = opt.isGoogleFont;
+                              });
+                            },
+                          );
+                        },
+                      ),
+                    ),
                   ),
                 ),
+                const SizedBox(width: 4),
                 IconButton(
                   tooltip: 'Bold',
                   visualDensity: VisualDensity.compact,
