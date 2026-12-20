@@ -216,16 +216,29 @@ class LayerPanelSheet extends StatelessWidget {
                   ),
                 ],
               ),
+              const SizedBox(height: 6),
               Row(
                 children: [
-                  Text('${(active.opacity * 100).round()}%', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
-                  Expanded(
-                    child: Slider(
-                      value: active.opacity.clamp(0.0, 1.0).toDouble(),
-                      onChanged: onOpacityChanged,
-                    ),
+                  Text(
+                    'Opacity ${(active.opacity * 100).round()}%',
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
                   ),
+                  const Spacer(),
+                  for (final pct in [25, 50, 100])
+                    Padding(
+                      padding: const EdgeInsets.only(left: 6),
+                      child: ChoiceChip(
+                        visualDensity: VisualDensity.compact,
+                        label: Text('$pct%', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+                        selected: (active.opacity * 100).round() == pct,
+                        onSelected: (_) => onOpacityChanged(pct / 100.0),
+                      ),
+                    ),
                 ],
+              ),
+              Slider(
+                value: active.opacity.clamp(0.0, 1.0).toDouble(),
+                onChanged: onOpacityChanged,
               ),
             ],
           ),

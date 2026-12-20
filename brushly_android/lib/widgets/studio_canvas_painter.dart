@@ -22,6 +22,8 @@ class StudioCanvasPainter extends CustomPainter {
     this.activePaint,
     this.selectionPath,
     this.marchingPhase = 0,
+    this.eyedropperPos,
+    this.eyedropperColor,
   });
 
   final Size canvasSize;
@@ -40,6 +42,8 @@ class StudioCanvasPainter extends CustomPainter {
   final Paint? activePaint;
   final Path? selectionPath;
   final double marchingPhase;
+  final Offset? eyedropperPos;
+  final Color? eyedropperColor;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -48,7 +52,7 @@ class StudioCanvasPainter extends CustomPainter {
     // 1. Background mode
     _drawBackground(canvas, rect);
 
-    // 2. Layers stack with blend modes, opacity, transforms, and clipping
+    // 2. Layers stack with blend modes, opacity, transforms
     canvas.save();
     canvas.clipRect(rect);
 
@@ -86,7 +90,7 @@ class StudioCanvasPainter extends CustomPainter {
       canvas.restore();
     }
 
-    // Active shape preview stroke
+    // Active shape / stroke preview
     if (activePath != null && activePaint != null) {
       canvas.drawPath(activePath!, activePaint!);
     }
@@ -105,6 +109,45 @@ class StudioCanvasPainter extends CustomPainter {
 
     // 6. Selection marching ants
     if (selectionPath != null) _drawMarchingAnts(canvas, selectionPath!);
+
+    // 7. Eyedropper crosshair indicator on exact sampled pixel
+    if (eyedropperPos != null && eyedropperColor != null) {
+      _drawEyedropperCrosshair(canvas, eyedropperPos!, eyedropperColor!);
+    }
+  }
+
+  void _drawEyedropperCrosshair(Canvas canvas, Offset pt, Color color) {
+    final radius = math.max(18.0, canvasSize.shortestSide * 0.025);
+    canvas.drawCircle(
+      pt,
+      radius,
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 3.5,
+    );
+    canvas.drawCircle(
+      pt,
+      radius + 3,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 4.0,
+    );
+    canvas.drawLine(
+      Offset(pt.dx - radius * 0.7, pt.dy),
+      Offset(pt.dx + radius * 0.7, pt.dy),
+      Paint()
+        ..color = Colors.black87
+        ..strokeWidth = 1.6,
+    );
+    canvas.drawLine(
+      Offset(pt.dx, pt.dy - radius * 0.7),
+      Offset(pt.dx, pt.dy + radius * 0.7),
+      Paint()
+        ..color = Colors.black87
+        ..strokeWidth = 1.6,
+    );
   }
 
   void _drawBackground(Canvas canvas, Rect rect) {
@@ -275,7 +318,7 @@ class StudioCanvasPainter extends CustomPainter {
         }
         canvas.drawLine(Offset(0, cy * 0.8), Offset(rect.width, cy * 0.8), p);
       case SymmetryMode.isometric:
-        final step = 72.0;
+        const step = 72.0;
         for (double i = -rect.height; i < rect.width + rect.height; i += step) {
           canvas.drawLine(Offset(i, 0), Offset(i + rect.height * 1.732, rect.height), p);
           canvas.drawLine(Offset(i, 0), Offset(i - rect.height * 1.732, rect.height), p);

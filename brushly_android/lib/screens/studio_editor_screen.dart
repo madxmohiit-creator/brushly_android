@@ -8,6 +8,7 @@ import '../data/presets.dart';
 import '../models/studio_models.dart';
 import '../theme/brushly_theme.dart';
 import '../utils/geometry.dart';
+import '../utils/raster_ops.dart';
 import '../utils/storage.dart';
 import '../widgets/brush_library_sheet.dart';
 import '../widgets/color_picker_sheet.dart';
@@ -66,6 +67,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   final FilterSettings _filters = FilterSettings();
 
   ShapeToolMode _shapeMode = ShapeToolMode.off;
+  ShapeToolMode? _savedShapeBeforeLasso;
   RulerMode _rulerMode = RulerMode.off;
   final Color _rulerColor = Colors.redAccent;
   SymmetryMode _symmetryMode = SymmetryMode.off;
@@ -76,6 +78,33 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   final Set<String> _favoriteMaterials = {};
   final List<String> _recentMaterials = [];
 
+  // Magic Wand & Paint Bucket state
+  SelectionCombineMode _selCombineMode = SelectionCombineMode.replace;
+  int _wandTolerance = 28;
+  bool _wandGapRecognition = true;
+  int _bucketTolerance = 32;
+  int _bucketExpandPx = 1;
+  bool _bucketGapRecognition = true;
+  Uint8List? _selectionMask;
+  int _selMaskW = 0;
+  int _selMaskH = 0;
+
+  // Moveable Text overlay state
+  PendingTextOverlay? _pendingText;
+
+  // Hold-to-sample Eyedropper loupe state
+  Offset? _eyedropperPos;
+  Color? _eyedropperColor;
+  Color? _eyedropperPrevColor;
+  Uint8List? _eyedropperRgba;
+  int _eyedropperW = 0;
+  int _eyedropperH = 0;
+  bool _eyedropperActive = false;
+
+  // Real background Blur tool cache
+  ui.Image? _blurSourceBlurred;
+  bool _blurApplying = false;
+
   bool _loading = true;
   bool _saving = false;
   final Set<int> _activePointers = {};
@@ -84,9 +113,16 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   Offset? _smoothedPt;
   List<Offset> _currentStroke = [];
   Path? _previewPath;
-  Path? _selectionPath;
+  Path? _selectionDisplayPath;
+  Path? _selectionClipPath;
   Timer? _antsTimer;
   double _marchingPhase = 0;
+
+  bool get _shapeApplies =>
+      _shapeMode != ShapeToolMode.off &&
+      (_activeTool == StudioTool.brush ||
+          _activeTool == StudioTool.eraser ||
+          _activeTool == StudioTool.specialPen);
 
   @override
   void initState() {
@@ -97,7 +133,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     );
     _initLayers();
     _antsTimer = Timer.periodic(const Duration(milliseconds: 120), (_) {
-      if (_selectionPath != null && mounted) {
+      if (_selectionDisplayPath != null && mounted) {
         setState(() => _marchingPhase += 2);
       }
     });
@@ -106,6 +142,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   @override
   void dispose() {
     _antsTimer?.cancel();
+    _blurSourceBlurred?.dispose();
     _viewCtrl.dispose();
     super.dispose();
   }
@@ -266,9 +303,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     if (layer.image != null) {
       c.drawImage(layer.image!, Offset.zero, Paint());
     }
-    if (_selectionPath != null) {
+    if (_selectionClipPath != null) {
       c.save();
-      c.clipPath(_selectionPath!);
+      c.clipPath(_selectionClipPath!);
     }
     if (layer.alphaLock) {
       c.saveLayer(Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), Paint());
@@ -277,7 +314,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     }
     c.drawPath(path, paint);
     if (layer.alphaLock) c.restore();
-    if (_selectionPath != null) c.restore();
+    if (_selectionClipPath != null) c.restore();
 
     final pic = rec.endRecording();
     final updated = await pic.toImage(w, h);
@@ -292,9 +329,14 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     final isEraser = _activeTool == StudioTool.eraser;
     final isBlur = _activeTool == StudioTool.blur;
     final p = Paint()
+      ..isAntiAlias = _stabilizer.smoothEdges
       ..color = isEraser
           ? Colors.transparent
-          : _brushColor.withValues(alpha: (_brushOpacity * _activeBrush.opacity).clamp(0.05, 1.0).toDouble())
+          : isBlur
+              ? Colors.white.withValues(alpha: 0.28)
+              : _brushColor.withValues(
+                  alpha: (_brushOpacity * _activeBrush.opacity).clamp(0.05, 1.0).toDouble(),
+                )
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
@@ -302,8 +344,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       ..blendMode = isEraser ? ui.BlendMode.clear : ui.BlendMode.srcOver;
 
     if (isBlur) {
-      p.maskFilter = const MaskFilter.blur(BlurStyle.normal, 8);
-      p.color = _brushColor.withValues(alpha: 0.25);
+      p.strokeWidth = math.max(1.5, _brushSize * 0.14);
     } else if (_activeBrush.hardness < 0.65 && !isEraser) {
       p.maskFilter = MaskFilter.blur(
         BlurStyle.normal,
@@ -313,32 +354,110 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     return p;
   }
 
+  void _clearSelection() {
+    setState(() {
+      _selectionMask = null;
+      _selMaskW = 0;
+      _selMaskH = 0;
+      _selectionDisplayPath = null;
+      _selectionClipPath = null;
+    });
+  }
+
+  void _setActiveTool(StudioTool tool, {bool announce = true}) {
+    setState(() {
+      if (tool == StudioTool.lasso) {
+        if (_shapeMode != ShapeToolMode.off) {
+          _savedShapeBeforeLasso = _shapeMode;
+          _shapeMode = ShapeToolMode.off;
+          if (announce && mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(
+                content: Text('Shape tool paused while using Lasso.'),
+                duration: Duration(milliseconds: 1400),
+              ),
+            );
+          }
+        }
+      } else if ((tool == StudioTool.brush ||
+              tool == StudioTool.eraser ||
+              tool == StudioTool.specialPen) &&
+          _savedShapeBeforeLasso != null) {
+        _shapeMode = _savedShapeBeforeLasso!;
+        _savedShapeBeforeLasso = null;
+      }
+      _activeTool = tool;
+    });
+  }
+
+  Future<void> _onCanvasTapUp(TapUpDetails d) async {
+    if (_pendingText != null) return;
+    final pt = _clampToCanvas(d.localPosition);
+    if (_activeTool == StudioTool.magicWand) {
+      await _runMagicWandAt(pt);
+    } else if (_activeTool == StudioTool.bucket) {
+      await _runBucketFillAt(pt);
+    } else if (_activeTool == StudioTool.eyedropper && _eyedropperActive) {
+      _finishEyedropper();
+    }
+  }
+
+  Future<void> _onCanvasTapDown(TapDownDetails d) async {
+    if (_pendingText != null) return;
+    if (_activeTool == StudioTool.eyedropper) {
+      await _startEyedropperAt(_clampToCanvas(d.localPosition));
+    }
+  }
+
+  void _onCanvasTapCancel() {
+    if (_activeTool == StudioTool.eyedropper && _eyedropperActive) {
+      _finishEyedropper();
+    }
+  }
+
+  Offset _clampToCanvas(Offset p) => Offset(
+        p.dx.clamp(0.0, _canvasSize.width).toDouble(),
+        p.dy.clamp(0.0, _canvasSize.height).toDouble(),
+      );
+
   Future<void> _onCanvasPanStart(DragStartDetails d) async {
+    if (_pendingText != null) return;
+    final raw = _clampToCanvas(d.localPosition);
     final pt = _grid.snap
         ? Offset(
-            (d.localPosition.dx / _grid.spacing).round() * _grid.spacing,
-            (d.localPosition.dy / _grid.spacing).round() * _grid.spacing,
+            (raw.dx / _grid.spacing).round() * _grid.spacing,
+            (raw.dy / _grid.spacing).round() * _grid.spacing,
           )
-        : d.localPosition;
+        : raw;
 
     if (_activeTool == StudioTool.eyedropper) {
-      await _sampleColorAt(pt);
+      if (!_eyedropperActive) {
+        await _startEyedropperAt(pt);
+      } else {
+        _updateEyedropperAt(pt);
+      }
+      return;
+    }
+    if (_activeTool == StudioTool.magicWand) {
+      await _runMagicWandAt(pt);
       return;
     }
     if (_activeTool == StudioTool.bucket) {
-      _pushUndo();
-      final fillRect = Path()..addRect(Offset.zero & _canvasSize);
-      await _commitPathToActiveLayer(
-        fillRect,
-        Paint()
-          ..color = _brushColor.withValues(alpha: _brushOpacity)
-          ..style = PaintingStyle.fill,
-      );
+      await _runBucketFillAt(pt);
       return;
     }
     if (_activeTool == StudioTool.transform) {
       _strokeStart = pt;
       _pushUndo();
+      return;
+    }
+    if (_activeTool == StudioTool.blur) {
+      _pushUndo();
+      _strokeStart = pt;
+      _smoothedPt = pt;
+      _currentStroke = [pt];
+      await _prepareBlurSnapshot();
+      await _applyBlurAlongStroke(_currentStroke);
       return;
     }
 
@@ -352,10 +471,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   }
 
   void _onCanvasPanUpdate(DragUpdateDetails d) {
-    final raw = d.localPosition;
+    if (_pendingText != null) return;
+    final raw = _clampToCanvas(d.localPosition);
+    if (_activeTool == StudioTool.eyedropper && _eyedropperActive) {
+      _updateEyedropperAt(raw);
+      return;
+    }
     if (_activeTool == StudioTool.transform && _strokeStart != null) {
-      final delta = raw - _strokeStart!;
-      _strokeStart = raw;
+      final delta = d.localPosition - _strokeStart!;
+      _strokeStart = d.localPosition;
       setState(() {
         _activeLayer.offsetX += delta.dx;
         _activeLayer.offsetY += delta.dy;
@@ -368,7 +492,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
         ? GeometryUtils.stabilizePoint(_smoothedPt!, raw, _stabilizer.constant)
         : raw;
 
-    if (_rulerMode != RulerMode.off) {
+    if (_rulerMode != RulerMode.off && _activeTool != StudioTool.lasso) {
       next = GeometryUtils.snapToRuler(
         next,
         _rulerMode,
@@ -379,12 +503,26 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     }
     _smoothedPt = next;
     _currentStroke.add(next);
+
+    if (_activeTool == StudioTool.blur) {
+      if (!_blurApplying) {
+        _applyBlurAlongStroke(List<Offset>.from(_currentStroke));
+      }
+      setState(() => _previewPath = _buildPreviewPath());
+      return;
+    }
+
     setState(() {
       _previewPath = _buildPreviewPath();
     });
   }
 
   Future<void> _onCanvasPanEnd(DragEndDetails _) async {
+    if (_pendingText != null) return;
+    if (_activeTool == StudioTool.eyedropper) {
+      _finishEyedropper();
+      return;
+    }
     if (_activeTool == StudioTool.transform) {
       _strokeStart = null;
       return;
@@ -399,7 +537,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       }
       lasso.close();
       setState(() {
-        _selectionPath = lasso;
+        _selectionMask = null;
+        _selMaskW = 0;
+        _selMaskH = 0;
+        _selectionDisplayPath = lasso;
+        _selectionClipPath = lasso;
         _previewPath = null;
         _currentStroke = [];
         _strokeStart = null;
@@ -407,9 +549,22 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       return;
     }
 
+    if (_activeTool == StudioTool.blur) {
+      await _applyBlurAlongStroke(List<Offset>.from(_currentStroke));
+      _blurSourceBlurred?.dispose();
+      _blurSourceBlurred = null;
+      setState(() {
+        _previewPath = null;
+        _currentStroke = [];
+        _strokeStart = null;
+        _smoothedPt = null;
+      });
+      return;
+    }
+
     final finalPath = _buildFinalStrokePath();
     final paint = _buildActivePaint();
-    if (_shapeMode != ShapeToolMode.off && _smartShape.filled) {
+    if (_shapeApplies && _smartShape.filled) {
       paint.style = PaintingStyle.fill;
     }
     await _commitPathToActiveLayer(finalPath, paint);
@@ -423,7 +578,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
   Path _buildPreviewPath() {
     if (_currentStroke.isEmpty) return Path();
-    if (_shapeMode != ShapeToolMode.off && _strokeStart != null) {
+    if (_shapeApplies && _strokeStart != null) {
       return GeometryUtils.buildShapePath(
         _shapeMode,
         _strokeStart!,
@@ -435,7 +590,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   }
 
   Path _buildFinalStrokePath() {
-    if (_shapeMode != ShapeToolMode.off && _strokeStart != null && _currentStroke.isNotEmpty) {
+    if (_shapeApplies && _strokeStart != null && _currentStroke.isNotEmpty) {
       return GeometryUtils.buildShapePath(
         _shapeMode,
         _strokeStart!,
@@ -465,47 +620,271 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     ).length;
 
     for (var copyIdx = 0; copyIdx < copies; copyIdx++) {
-      final start = GeometryUtils.expandSymmetry(
-        pts.first,
-        _symmetryMode,
-        _canvasSize,
-        radialDivisions: _radialDivisions,
-      )[copyIdx];
-      combined.moveTo(start.dx, start.dy);
-      for (var i = 1; i < pts.length; i++) {
-        final p = GeometryUtils.expandSymmetry(
-          pts[i],
-          _symmetryMode,
-          _canvasSize,
-          radialDivisions: _radialDivisions,
-        )[copyIdx];
-        combined.lineTo(p.dx, p.dy);
+      final copyPts = <Offset>[];
+      for (var i = 0; i < pts.length; i++) {
+        copyPts.add(
+          GeometryUtils.expandSymmetry(
+            pts[i],
+            _symmetryMode,
+            _canvasSize,
+            radialDivisions: _radialDivisions,
+          )[copyIdx],
+        );
       }
+      GeometryUtils.appendPolylineToPath(
+        combined,
+        copyPts,
+        smoothEdges: _stabilizer.smoothEdges,
+      );
     }
     return combined;
   }
 
-  Future<void> _sampleColorAt(Offset pt) async {
+  Future<void> _runMagicWandAt(Offset pt) async {
     final flat = await _flattenCanvas(includeBg: true);
-    final data = await flat.toByteData(format: ui.ImageByteFormat.rawRgba);
+    final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 420);
     flat.dispose();
-    if (data == null) return;
-    final x = pt.dx.round().clamp(0, _canvasSize.width.round() - 1).toInt();
-    final y = pt.dy.round().clamp(0, _canvasSize.height.round() - 1).toInt();
-    final idx = (y * _canvasSize.width.round() + x) * 4;
-    final r = data.getUint8(idx);
-    final g = data.getUint8(idx + 1);
-    final b = data.getUint8(idx + 2);
-    final a = data.getUint8(idx + 3);
+    if (!mounted) return;
+
+    final sx = ((pt.dx / _canvasSize.width) * raster.width)
+        .floor()
+        .clamp(0, raster.width - 1)
+        .toInt();
+    final sy = ((pt.dy / _canvasSize.height) * raster.height)
+        .floor()
+        .clamp(0, raster.height - 1)
+        .toInt();
+
+    final newMask = RasterOps.computeFloodMask(
+      rgba: raster.rgba,
+      width: raster.width,
+      height: raster.height,
+      startX: sx,
+      startY: sy,
+      tolerance: _wandTolerance,
+      gapRecognition: _wandGapRecognition,
+    );
+
+    Uint8List merged;
+    if (_selCombineMode == SelectionCombineMode.replace ||
+        _selectionMask == null ||
+        _selMaskW != raster.width ||
+        _selMaskH != raster.height) {
+      merged = newMask;
+    } else {
+      merged = Uint8List.fromList(_selectionMask!);
+      for (var i = 0; i < merged.length; i++) {
+        if (_selCombineMode == SelectionCombineMode.add) {
+          if (newMask[i] == 1) merged[i] = 1;
+        } else {
+          if (newMask[i] == 1) merged[i] = 0;
+        }
+      }
+    }
+
+    final scaleX = _canvasSize.width / raster.width;
+    final scaleY = _canvasSize.height / raster.height;
+    final boundary = RasterOps.maskToBoundaryPath(
+      mask: merged,
+      maskWidth: raster.width,
+      maskHeight: raster.height,
+      scaleX: scaleX,
+      scaleY: scaleY,
+    );
+    final fill = RasterOps.maskToFillPath(
+      mask: merged,
+      maskWidth: raster.width,
+      maskHeight: raster.height,
+      scaleX: scaleX,
+      scaleY: scaleY,
+    );
+
     setState(() {
-      _brushColor = Color.fromARGB(a, r, g, b);
+      _selectionMask = merged;
+      _selMaskW = raster.width;
+      _selMaskH = raster.height;
+      _selectionDisplayPath = boundary;
+      _selectionClipPath = fill;
+    });
+  }
+
+  Future<void> _runBucketFillAt(Offset pt) async {
+    final flat = await _flattenCanvas(includeBg: true);
+    final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 480);
+    flat.dispose();
+    if (!mounted) return;
+
+    final sx = ((pt.dx / _canvasSize.width) * raster.width)
+        .floor()
+        .clamp(0, raster.width - 1)
+        .toInt();
+    final sy = ((pt.dy / _canvasSize.height) * raster.height)
+        .floor()
+        .clamp(0, raster.height - 1)
+        .toInt();
+
+    final mask = RasterOps.computeFloodMask(
+      rgba: raster.rgba,
+      width: raster.width,
+      height: raster.height,
+      startX: sx,
+      startY: sy,
+      tolerance: _bucketTolerance,
+      expandPx: _bucketExpandPx,
+      gapRecognition: _bucketGapRecognition,
+    );
+
+    final scaleX = _canvasSize.width / raster.width;
+    final scaleY = _canvasSize.height / raster.height;
+    final fillPath = RasterOps.maskToFillPath(
+      mask: mask,
+      maskWidth: raster.width,
+      maskHeight: raster.height,
+      scaleX: scaleX,
+      scaleY: scaleY,
+    );
+
+    _pushUndo();
+    await _commitPathToActiveLayer(
+      fillPath,
+      Paint()
+        ..color = _brushColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble())
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = false,
+    );
+  }
+
+  Future<void> _prepareBlurSnapshot() async {
+    _blurSourceBlurred?.dispose();
+    _blurSourceBlurred = null;
+    final w = _canvasSize.width.round();
+    final h = _canvasSize.height.round();
+
+    // Sample composite background + visible layers so blur always softens what's underneath
+    final source = await _flattenCanvas(includeBg: true);
+    final sigma = (_brushSize * 0.25).clamp(2.5, 18.0).toDouble();
+    final rec = ui.PictureRecorder();
+    final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+    c.drawImage(
+      source,
+      Offset.zero,
+      Paint()
+        ..imageFilter = ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma)
+        ..filterQuality = FilterQuality.medium,
+    );
+    final pic = rec.endRecording();
+    final blurred = await pic.toImage(w, h);
+    pic.dispose();
+    source.dispose();
+    _blurSourceBlurred = blurred;
+  }
+
+  Future<void> _applyBlurAlongStroke(List<Offset> pts) async {
+    if (_blurSourceBlurred == null || pts.isEmpty || _blurApplying) return;
+    _blurApplying = true;
+    try {
+      final layer = _activeLayer;
+      final w = _canvasSize.width.round();
+      final h = _canvasSize.height.round();
+      final strokePath = _buildSymmetryStrokePath(pts);
+
+      final rec = ui.PictureRecorder();
+      final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+      if (layer.image != null) {
+        c.drawImage(layer.image!, Offset.zero, Paint());
+      }
+      if (_selectionClipPath != null) {
+        c.save();
+        c.clipPath(_selectionClipPath!);
+      }
+
+      // Draw blurred background strictly inside the stroke alpha mask
+      c.saveLayer(Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), Paint());
+      final maskPaint = Paint()
+        ..color = Colors.white.withValues(alpha: _brushOpacity.clamp(0.15, 1.0).toDouble())
+        ..style = PaintingStyle.stroke
+        ..strokeCap = StrokeCap.round
+        ..strokeJoin = StrokeJoin.round
+        ..strokeWidth = _brushSize
+        ..isAntiAlias = true
+        ..maskFilter = MaskFilter.blur(
+          BlurStyle.normal,
+          math.max(2.0, _brushSize * 0.16),
+        );
+      c.drawPath(strokePath, maskPaint);
+      c.drawImage(
+        _blurSourceBlurred!,
+        Offset.zero,
+        Paint()..blendMode = ui.BlendMode.srcIn,
+      );
+      c.restore();
+
+      if (_selectionClipPath != null) c.restore();
+
+      final pic = rec.endRecording();
+      final updated = await pic.toImage(w, h);
+      pic.dispose();
+      if (!mounted) return;
+      setState(() {
+        _layers[_activeLayerIdx] = layer.copyMeta()..image = updated;
+      });
+    } finally {
+      _blurApplying = false;
+    }
+  }
+
+  Future<void> _startEyedropperAt(Offset pt) async {
+    final flat = await _flattenCanvas(includeBg: true);
+    final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 640);
+    flat.dispose();
+    if (!mounted) return;
+    _eyedropperRgba = raster.rgba;
+    _eyedropperW = raster.width;
+    _eyedropperH = raster.height;
+    _eyedropperPrevColor = _brushColor;
+    _eyedropperActive = true;
+    _updateEyedropperAt(pt);
+  }
+
+  void _updateEyedropperAt(Offset pt) {
+    final rgba = _eyedropperRgba;
+    if (rgba == null || _eyedropperW <= 0 || _eyedropperH <= 0) return;
+    final x = ((pt.dx / _canvasSize.width) * _eyedropperW)
+        .floor()
+        .clamp(0, _eyedropperW - 1)
+        .toInt();
+    final y = ((pt.dy / _canvasSize.height) * _eyedropperH)
+        .floor()
+        .clamp(0, _eyedropperH - 1)
+        .toInt();
+    final idx = (y * _eyedropperW + x) * 4;
+    final c = Color.fromARGB(rgba[idx + 3], rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+    setState(() {
+      _eyedropperPos = pt;
+      _eyedropperColor = c;
+    });
+  }
+
+  void _finishEyedropper() {
+    final sampled = _eyedropperColor;
+    setState(() {
+      if (sampled != null) _brushColor = sampled;
+      _eyedropperPos = null;
+      _eyedropperColor = null;
+      _eyedropperPrevColor = null;
+      _eyedropperRgba = null;
+      _eyedropperW = 0;
+      _eyedropperH = 0;
+      _eyedropperActive = false;
       _activeTool = StudioTool.brush;
     });
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Color sampled from canvas.'), duration: Duration(milliseconds: 900)),
-      );
-    }
+  }
+
+  String _colorHex(Color c) {
+    final r = (c.r * 255).round().toRadixString(16).padLeft(2, '0').toUpperCase();
+    final g = (c.g * 255).round().toRadixString(16).padLeft(2, '0').toUpperCase();
+    final b = (c.b * 255).round().toRadixString(16).padLeft(2, '0').toUpperCase();
+    return '#$r$g$b';
   }
 
   Future<void> _applyFilterPreview() async {
@@ -546,8 +925,12 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     });
   }
 
-  Future<void> _stampText(String text, double fontSize, bool bold) async {
-    if (text.trim().isEmpty) return;
+  Future<void> _stampPendingText() async {
+    final overlay = _pendingText;
+    if (overlay == null || overlay.text.trim().isEmpty) {
+      setState(() => _pendingText = null);
+      return;
+    }
     _pushUndo();
     final w = _canvasSize.width.round();
     final h = _canvasSize.height.round();
@@ -556,23 +939,35 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     if (_activeLayer.image != null) {
       c.drawImage(_activeLayer.image!, Offset.zero, Paint());
     }
+    if (_selectionClipPath != null) {
+      c.save();
+      c.clipPath(_selectionClipPath!);
+    }
     final tp = TextPainter(
       text: TextSpan(
-        text: text,
+        text: overlay.text,
         style: TextStyle(
-          color: _brushColor,
-          fontSize: fontSize,
-          fontWeight: bold ? FontWeight.w800 : FontWeight.w500,
+          color: overlay.color,
+          fontSize: overlay.fontSize,
+          fontWeight: overlay.bold ? FontWeight.w800 : FontWeight.w500,
         ),
       ),
       textDirection: TextDirection.ltr,
-    )..layout(maxWidth: w * 0.85);
-    tp.paint(c, Offset((w - tp.width) / 2, (h - tp.height) / 2));
+      textAlign: TextAlign.center,
+    )..layout(maxWidth: w * 0.9);
+    c.save();
+    c.translate(overlay.position.dx, overlay.position.dy);
+    c.rotate(overlay.rotation);
+    tp.paint(c, Offset(-tp.width / 2, -tp.height / 2));
+    c.restore();
+    if (_selectionClipPath != null) c.restore();
     final pic = rec.endRecording();
     final out = await pic.toImage(w, h);
     pic.dispose();
+    if (!mounted) return;
     setState(() {
       _layers[_activeLayerIdx] = _activeLayer.copyMeta()..image = out;
+      _pendingText = null;
     });
   }
 
@@ -685,6 +1080,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                               setState(() => _activePointers.remove(e.pointer));
                             },
                             child: GestureDetector(
+                              onTapDown: _twoFingerNav ? null : _onCanvasTapDown,
+                              onTapUp: _twoFingerNav ? null : _onCanvasTapUp,
+                              onTapCancel: _twoFingerNav ? null : _onCanvasTapCancel,
                               onPanStart: _twoFingerNav ? null : _onCanvasPanStart,
                               onPanUpdate: _twoFingerNav ? null : _onCanvasPanUpdate,
                               onPanEnd: _twoFingerNav ? null : _onCanvasPanEnd,
@@ -700,26 +1098,37 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                     ),
                                   ],
                                 ),
-                                child: CustomPaint(
-                                  size: _canvasSize,
-                                  painter: StudioCanvasPainter(
-                                    canvasSize: _canvasSize,
-                                    layers: _layers,
-                                    bgMode: _bgMode,
-                                    zoomDisplay: _zoomDisplay,
-                                    grid: _grid,
-                                    manga: _manga,
-                                    rulerMode: _rulerMode,
-                                    rulerColor: _rulerColor,
-                                    symmetryMode: _symmetryMode,
-                                    symmetryColor: _symmetryColor,
-                                    radialDivisions: _radialDivisions,
-                                    straightAngleRad: _straightAngleRad,
-                                    activePath: _previewPath,
-                                    activePaint: _previewPath != null ? _buildActivePaint() : null,
-                                    selectionPath: _selectionPath,
-                                    marchingPhase: _marchingPhase,
-                                  ),
+                                child: Stack(
+                                  clipBehavior: Clip.none,
+                                  children: [
+                                    Positioned.fill(
+                                      child: CustomPaint(
+                                        size: _canvasSize,
+                                        painter: StudioCanvasPainter(
+                                          canvasSize: _canvasSize,
+                                          layers: _layers,
+                                          bgMode: _bgMode,
+                                          zoomDisplay: _zoomDisplay,
+                                          grid: _grid,
+                                          manga: _manga,
+                                          rulerMode: _rulerMode,
+                                          rulerColor: _rulerColor,
+                                          symmetryMode: _symmetryMode,
+                                          symmetryColor: _symmetryColor,
+                                          radialDivisions: _radialDivisions,
+                                          straightAngleRad: _straightAngleRad,
+                                          activePath: _previewPath,
+                                          activePaint: _previewPath != null ? _buildActivePaint() : null,
+                                          selectionPath: _selectionDisplayPath,
+                                          marchingPhase: _marchingPhase,
+                                          eyedropperPos: _eyedropperPos,
+                                          eyedropperColor: _eyedropperColor,
+                                        ),
+                                      ),
+                                    ),
+                                    if (_pendingText != null)
+                                      _buildPendingTextCanvasOverlay(_pendingText!),
+                                  ],
                                 ),
                               ),
                             ),
@@ -865,6 +1274,19 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                       ),
                     ),
 
+                  // Eyedropper Live Zoomed Loupe Preview (finger never hides the color)
+                  if (_eyedropperActive && _eyedropperColor != null && _eyedropperPos != null)
+                    Positioned(
+                      top: 66,
+                      left: 0,
+                      right: 0,
+                      child: IgnorePointer(
+                        child: Center(
+                          child: _buildEyedropperLoupe(),
+                        ),
+                      ),
+                    ),
+
                   // Bottom Sliders & Dock
                   Positioned(
                     bottom: 8,
@@ -873,7 +1295,17 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (!_uiCollapsed) ...[
+                        if (_pendingText != null) ...[
+                          _buildPendingTextToolbar(_pendingText!),
+                          const SizedBox(height: 6),
+                        ] else if (_activeTool == StudioTool.magicWand && !_uiCollapsed) ...[
+                          _buildMagicWandBar(),
+                          const SizedBox(height: 6),
+                        ] else if (_activeTool == StudioTool.bucket && !_uiCollapsed) ...[
+                          _buildBucketBar(),
+                          const SizedBox(height: 6),
+                        ],
+                        if (!_uiCollapsed && _pendingText == null) ...[
                           Material(
                             color: scheme.surface.withValues(alpha: 0.94),
                             elevation: 2,
@@ -1092,7 +1524,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                 } else if (tool == StudioTool.canvas) {
                   _openViewSettings();
                 } else {
-                  setState(() => _activeTool = tool);
+                  _setActiveTool(tool);
                 }
               },
               icon: Icon(_toolIcon(tool), size: 18),
@@ -1360,6 +1792,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                     setS(() {});
                   },
                 ),
+                SwitchListTile(
+                  title: const Text('Smooth Edges'),
+                  subtitle: const Text('Anti-aliased smooth curves on strokes'),
+                  value: _stabilizer.smoothEdges,
+                  onChanged: (v) {
+                    setState(() => _stabilizer.smoothEdges = v);
+                    setS(() {});
+                  },
+                ),
                 const SizedBox(height: 8),
                 SegmentedButton<ZoomDisplayMode>(
                   segments: const [
@@ -1419,18 +1860,46 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
               ActionChip(
                 label: const Text('Remove Selection'),
                 onPressed: () {
-                  setState(() => _selectionPath = null);
+                  _clearSelection();
                   Navigator.of(context).pop();
                 },
               ),
               ActionChip(
                 label: const Text('Invert Selection'),
                 onPressed: () {
-                  if (_selectionPath != null) {
-                    final full = Path()..addRect(Offset.zero & _canvasSize);
+                  if (_selectionMask != null && _selMaskW > 0 && _selMaskH > 0) {
+                    final inv = Uint8List(_selectionMask!.length);
+                    for (var i = 0; i < inv.length; i++) {
+                      inv[i] = _selectionMask![i] == 1 ? 0 : 1;
+                    }
+                    final sx = _canvasSize.width / _selMaskW;
+                    final sy = _canvasSize.height / _selMaskH;
                     setState(() {
-                      _selectionPath = Path.combine(PathOperation.difference, full, _selectionPath!);
+                      _selectionMask = inv;
+                      _selectionDisplayPath = RasterOps.maskToBoundaryPath(
+                        mask: inv,
+                        maskWidth: _selMaskW,
+                        maskHeight: _selMaskH,
+                        scaleX: sx,
+                        scaleY: sy,
+                      );
+                      _selectionClipPath = RasterOps.maskToFillPath(
+                        mask: inv,
+                        maskWidth: _selMaskW,
+                        maskHeight: _selMaskH,
+                        scaleX: sx,
+                        scaleY: sy,
+                      );
                     });
+                  } else if (_selectionClipPath != null) {
+                    final full = Path()..addRect(Offset.zero & _canvasSize);
+                    try {
+                      final invPath = Path.combine(PathOperation.difference, full, _selectionClipPath!);
+                      setState(() {
+                        _selectionDisplayPath = invPath;
+                        _selectionClipPath = invPath;
+                      });
+                    } catch (_) {}
                   }
                   Navigator.of(context).pop();
                 },
@@ -1438,7 +1907,14 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
               ActionChip(
                 label: const Text('Select All'),
                 onPressed: () {
-                  setState(() => _selectionPath = Path()..addRect(Offset.zero & _canvasSize));
+                  final full = Path()..addRect(Offset.zero & _canvasSize);
+                  setState(() {
+                    _selectionMask = null;
+                    _selMaskW = 0;
+                    _selMaskH = 0;
+                    _selectionDisplayPath = full;
+                    _selectionClipPath = full;
+                  });
                   Navigator.of(context).pop();
                 },
               ),
@@ -1501,6 +1977,16 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                 const Divider(),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
+                  title: const Text('Smooth Edges'),
+                  subtitle: const Text('Silky anti-aliased quadratic curves'),
+                  value: _stabilizer.smoothEdges,
+                  onChanged: (v) {
+                    setState(() => _stabilizer.smoothEdges = v);
+                    setS(() {});
+                  },
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
                   title: const Text('Force Fade Taper'),
                   value: _stabilizer.forceFade,
                   onChanged: (v) {
@@ -1530,50 +2016,81 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   void _openShapeSheet() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (_) => StatefulBuilder(
-        builder: (ctx, setS) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Shape Tool', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: ShapeToolMode.values.map((m) {
-                    return ChoiceChip(
-                      label: Text(m.label),
-                      selected: _shapeMode == m,
-                      onSelected: (_) {
-                        setState(() => _shapeMode = m);
-                        setS(() {});
-                      },
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 8),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Smart Shape (auto-recognize freehand)'),
-                  value: _smartShape.enabled,
-                  onChanged: (v) {
-                    setState(() => _smartShape.enabled = v);
-                    setS(() {});
-                  },
-                ),
-                SwitchListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Fill Shapes'),
-                  value: _smartShape.filled,
-                  onChanged: (v) {
-                    setState(() => _smartShape.filled = v);
-                    setS(() {});
-                  },
-                ),
-              ],
+        builder: (ctx, setS) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.62,
+          minChildSize: 0.4,
+          maxChildSize: 0.88,
+          builder: (_, scrollCtrl) => SafeArea(
+            child: SingleChildScrollView(
+              controller: scrollCtrl,
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Text('Shape Tool', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 16)),
+                      const Spacer(),
+                      Text(
+                        '${ShapeToolMode.values.length - 1} templates',
+                        style: TextStyle(fontSize: 12, color: Theme.of(ctx).colorScheme.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                  if (_activeTool == StudioTool.lasso)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6),
+                      child: Text(
+                        'Shape tool is paused while Lasso is active.',
+                        style: TextStyle(fontSize: 12, color: Theme.of(ctx).colorScheme.primary),
+                      ),
+                    ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: ShapeToolMode.values.map((m) {
+                      return ChoiceChip(
+                        label: Text(m.label),
+                        selected: _shapeMode == m,
+                        onSelected: (_) {
+                          setState(() {
+                            _shapeMode = m;
+                            _savedShapeBeforeLasso = null;
+                            if (_activeTool == StudioTool.lasso && m != ShapeToolMode.off) {
+                              _activeTool = StudioTool.brush;
+                            }
+                          });
+                          setS(() {});
+                        },
+                      );
+                    }).toList(),
+                  ),
+                  const SizedBox(height: 10),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Smart Shape (auto-recognize freehand)'),
+                    value: _smartShape.enabled,
+                    onChanged: (v) {
+                      setState(() => _smartShape.enabled = v);
+                      setS(() {});
+                    },
+                  ),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Fill Shapes'),
+                    value: _smartShape.filled,
+                    onChanged: (v) {
+                      setState(() => _smartShape.filled = v);
+                      setS(() {});
+                    },
+                  ),
+                ],
+              ),
             ),
           ),
         ),
@@ -1686,8 +2203,31 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('Materials & Textures', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18)),
-                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('Materials & Textures', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18)),
+                            Text(
+                              'Original procedural textures — royalty-free',
+                              style: TextStyle(fontSize: 11),
+                            ),
+                          ],
+                        ),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: () async {
+                          Navigator.of(ctx).pop();
+                          await _importImageAsLayer();
+                        },
+                        icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
+                        label: const Text('Custom Img'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
                   SegmentedButton<String>(
                     segments: const [
                       ButtonSegment(value: 'All', label: Text('All')),
@@ -1730,8 +2270,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                     children: [
                                       CustomPaint(painter: MaterialPatternPainter(pattern: pat, tileSize: 24)),
                                       Positioned(
-                                        top: 2,
-                                        right: 2,
+                                        top: 4,
+                                        right: 4,
                                         child: InkWell(
                                           onTap: () {
                                             setState(() {
@@ -1743,10 +2283,17 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                             });
                                             setS(() {});
                                           },
-                                          child: Icon(
-                                            fav ? Icons.star : Icons.star_border,
-                                            size: 18,
-                                            color: fav ? Colors.amber : Colors.black54,
+                                          child: Container(
+                                            padding: const EdgeInsets.all(3),
+                                            decoration: BoxDecoration(
+                                              color: Colors.black.withValues(alpha: 0.55),
+                                              shape: BoxShape.circle,
+                                            ),
+                                            child: Icon(
+                                              fav ? Icons.star : Icons.star_border,
+                                              size: 16,
+                                              color: fav ? Colors.amber : Colors.white,
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -1755,14 +2302,18 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                         right: 0,
                                         bottom: 0,
                                         child: Container(
-                                          color: Colors.black54,
-                                          padding: const EdgeInsets.all(3),
+                                          color: Colors.black.withValues(alpha: 0.8),
+                                          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 4),
                                           child: Text(
                                             pat.name,
                                             textAlign: TextAlign.center,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(color: Colors.white, fontSize: 10),
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 10.5,
+                                              fontWeight: FontWeight.w600,
+                                            ),
                                           ),
                                         ),
                                       ),
@@ -1843,9 +2394,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   }
 
   void _openTextModal() {
-    final ctrl = TextEditingController();
-    var size = 48.0;
-    var bold = true;
+    final ctrl = TextEditingController(text: _pendingText?.text ?? '');
+    var size = _pendingText?.fontSize ?? 56.0;
+    var bold = _pendingText?.bold ?? true;
     showDialog<void>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -1856,9 +2407,27 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
             children: [
               TextField(
                 controller: ctrl,
-                decoration: const InputDecoration(labelText: 'Text', border: OutlineInputBorder()),
+                autofocus: true,
+                decoration: const InputDecoration(
+                  labelText: 'Text',
+                  helperText: 'Drag anywhere on the canvas to place after adding.',
+                  border: OutlineInputBorder(),
+                ),
               ),
-              Slider(min: 16, max: 160, value: size, onChanged: (v) => setS(() => size = v)),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Text('Size ${size.round()}'),
+                  Expanded(
+                    child: Slider(
+                      min: 16,
+                      max: 180,
+                      value: size.clamp(16.0, 180.0).toDouble(),
+                      onChanged: (v) => setS(() => size = v),
+                    ),
+                  ),
+                ],
+              ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 title: const Text('Bold'),
@@ -1870,11 +2439,394 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
           actions: [
             TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
             FilledButton(
-              onPressed: () async {
+              onPressed: () {
+                final text = ctrl.text.trim();
                 Navigator.of(ctx).pop();
-                await _stampText(ctrl.text, size, bold);
+                if (text.isEmpty) return;
+                setState(() {
+                  _pendingText = PendingTextOverlay(
+                    text: text,
+                    position: Offset(_canvasSize.width / 2, _canvasSize.height / 2),
+                    fontSize: size,
+                    bold: bold,
+                    color: _brushColor,
+                  );
+                });
               },
-              child: const Text('Add'),
+              child: const Text('Place Text'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPendingTextCanvasOverlay(PendingTextOverlay overlay) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: overlay.text,
+        style: TextStyle(
+          color: overlay.color,
+          fontSize: overlay.fontSize,
+          fontWeight: overlay.bold ? FontWeight.w800 : FontWeight.w500,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      textAlign: TextAlign.center,
+    )..layout(maxWidth: _canvasSize.width * 0.9);
+    final boxW = math.max(80.0, tp.width + 36);
+    final boxH = math.max(48.0, tp.height + 24);
+
+    return Positioned(
+      left: overlay.position.dx - boxW / 2,
+      top: overlay.position.dy - boxH / 2,
+      width: boxW,
+      height: boxH,
+      child: GestureDetector(
+        onPanUpdate: (d) {
+          setState(() {
+            overlay.position = Offset(
+              (overlay.position.dx + d.delta.dx).clamp(0.0, _canvasSize.width).toDouble(),
+              (overlay.position.dy + d.delta.dy).clamp(0.0, _canvasSize.height).toDouble(),
+            );
+          });
+        },
+        child: Transform.rotate(
+          angle: overlay.rotation,
+          child: Container(
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              border: Border.all(color: Colors.blueAccent, width: 3),
+              borderRadius: BorderRadius.circular(12),
+              color: Colors.blueAccent.withValues(alpha: 0.06),
+            ),
+            child: Text(
+              overlay.text,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                color: overlay.color,
+                fontSize: overlay.fontSize,
+                fontWeight: overlay.bold ? FontWeight.w800 : FontWeight.w500,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPendingTextToolbar(PendingTextOverlay overlay) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: scheme.surface.withValues(alpha: 0.96),
+      elevation: 4,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.open_with, size: 16),
+                const SizedBox(width: 6),
+                const Expanded(
+                  child: Text(
+                    'Drag text to move',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Bold',
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    Icons.format_bold,
+                    color: overlay.bold ? scheme.primary : scheme.onSurfaceVariant,
+                  ),
+                  onPressed: () => setState(() => overlay.bold = !overlay.bold),
+                ),
+                TextButton(
+                  onPressed: () => setState(() => _pendingText = null),
+                  child: const Text('Cancel'),
+                ),
+                FilledButton(
+                  onPressed: _stampPendingText,
+                  child: const Text('Apply'),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                SizedBox(
+                  width: 48,
+                  child: Text('Sz ${overlay.fontSize.round()}', style: const TextStyle(fontSize: 11)),
+                ),
+                Expanded(
+                  child: Slider(
+                    min: 16,
+                    max: 180,
+                    value: overlay.fontSize.clamp(16.0, 180.0).toDouble(),
+                    onChanged: (v) => setState(() => overlay.fontSize = v),
+                  ),
+                ),
+                SizedBox(
+                  width: 48,
+                  child: Text('${(overlay.rotation * 180 / math.pi).round()}°', style: const TextStyle(fontSize: 11)),
+                ),
+                Expanded(
+                  child: Slider(
+                    min: -math.pi,
+                    max: math.pi,
+                    value: overlay.rotation.clamp(-math.pi, math.pi).toDouble(),
+                    onChanged: (v) => setState(() => overlay.rotation = v),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMagicWandBar() {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: scheme.surface.withValues(alpha: 0.96),
+      elevation: 4,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: SegmentedButton<SelectionCombineMode>(
+                    showSelectedIcon: false,
+                    segments: SelectionCombineMode.values
+                        .map((m) => ButtonSegment(
+                              value: m,
+                              label: Text(m.label, style: const TextStyle(fontSize: 11)),
+                            ))
+                        .toList(),
+                    selected: {_selCombineMode},
+                    onSelectionChanged: (s) => setState(() => _selCombineMode = s.first),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Clear Selection',
+                  icon: const Icon(Icons.deselect, size: 20),
+                  onPressed: _selectionDisplayPath == null ? null : _clearSelection,
+                ),
+                IconButton(
+                  tooltip: 'Magic Wand Settings',
+                  icon: const Icon(Icons.settings, size: 20),
+                  onPressed: _openWandSettingsDialog,
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                const SizedBox(width: 4),
+                const Expanded(
+                  child: Text(
+                    'Gap Recognition',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                ),
+                Text(
+                  'Tol $_wandTolerance',
+                  style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+                ),
+                const SizedBox(width: 6),
+                Switch(
+                  value: _wandGapRecognition,
+                  onChanged: (v) => setState(() => _wandGapRecognition = v),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  void _openWandSettingsDialog() {
+    var tol = _wandTolerance;
+    var gap = _wandGapRecognition;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setS) => AlertDialog(
+          title: const Text('Magic Wand Settings'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Text('Tolerance: $tol'),
+                  Expanded(
+                    child: Slider(
+                      min: 2,
+                      max: 90,
+                      value: tol.toDouble(),
+                      onChanged: (v) => setS(() => tol = v.round()),
+                    ),
+                  ),
+                ],
+              ),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Gap Recognition'),
+                subtitle: const Text('Closes small gaps in lineart edges'),
+                value: gap,
+                onChanged: (v) => setS(() => gap = v),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
+            FilledButton(
+              onPressed: () {
+                setState(() {
+                  _wandTolerance = tol;
+                  _wandGapRecognition = gap;
+                });
+                Navigator.of(ctx).pop();
+              },
+              child: const Text('Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBucketBar() {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: scheme.surface.withValues(alpha: 0.96),
+      elevation: 4,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Row(
+          children: [
+            Text('Tol $_bucketTolerance', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+            Expanded(
+              child: Slider(
+                min: 4,
+                max: 90,
+                value: _bucketTolerance.toDouble(),
+                onChanged: (v) => setState(() => _bucketTolerance = v.round()),
+              ),
+            ),
+            Text('Exp ${_bucketExpandPx}px', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+            SizedBox(
+              width: 92,
+              child: Slider(
+                min: 0,
+                max: 4,
+                divisions: 4,
+                value: _bucketExpandPx.toDouble(),
+                onChanged: (v) => setState(() => _bucketExpandPx = v.round()),
+              ),
+            ),
+            IconButton(
+              tooltip: _bucketGapRecognition ? 'Gap Close ON' : 'Gap Close OFF',
+              visualDensity: VisualDensity.compact,
+              icon: Icon(
+                Icons.join_inner,
+                size: 18,
+                color: _bucketGapRecognition ? scheme.primary : scheme.onSurfaceVariant,
+              ),
+              onPressed: () => setState(() => _bucketGapRecognition = !_bucketGapRecognition),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEyedropperLoupe() {
+    final sampled = _eyedropperColor!;
+    final prev = _eyedropperPrevColor ?? _brushColor;
+    final pt = _eyedropperPos!;
+    final rgba = _eyedropperRgba;
+    final cx = ((pt.dx / _canvasSize.width) * _eyedropperW).floor();
+    final cy = ((pt.dy / _canvasSize.height) * _eyedropperH).floor();
+
+    return Material(
+      elevation: 8,
+      borderRadius: BorderRadius.circular(28),
+      color: Theme.of(context).colorScheme.surface.withValues(alpha: 0.96),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 58,
+              height: 58,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(color: sampled, width: 5),
+                boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 6)],
+              ),
+              child: ClipOval(
+                child: rgba != null
+                    ? CustomPaint(
+                        painter: _LoupeGridPainter(
+                          rgba: rgba,
+                          imgW: _eyedropperW,
+                          imgH: _eyedropperH,
+                          centerX: cx,
+                          centerY: cy,
+                        ),
+                      )
+                    : Container(color: sampled),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _colorHex(sampled),
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  children: [
+                    Container(
+                      width: 22,
+                      height: 14,
+                      decoration: BoxDecoration(
+                        color: prev,
+                        borderRadius: const BorderRadius.horizontal(left: Radius.circular(4)),
+                        border: Border.all(color: Colors.black26),
+                      ),
+                    ),
+                    Container(
+                      width: 22,
+                      height: 14,
+                      decoration: BoxDecoration(
+                        color: sampled,
+                        borderRadius: const BorderRadius.horizontal(right: Radius.circular(4)),
+                        border: Border.all(color: Colors.black26),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Release to pick',
+                  style: TextStyle(fontSize: 10, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                ),
+              ],
             ),
           ],
         ),
@@ -1914,3 +2866,69 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     );
   }
 }
+
+class _LoupeGridPainter extends CustomPainter {
+  const _LoupeGridPainter({
+    required this.rgba,
+    required this.imgW,
+    required this.imgH,
+    required this.centerX,
+    required this.centerY,
+  });
+
+  final Uint8List rgba;
+  final int imgW;
+  final int imgH;
+  final int centerX;
+  final int centerY;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const grid = 9;
+    const half = grid ~/ 2;
+    final cellW = size.width / grid;
+    final cellH = size.height / grid;
+    final paint = Paint()..isAntiAlias = false;
+
+    for (var dy = -half; dy <= half; dy++) {
+      final y = (centerY + dy).clamp(0, imgH - 1).toInt();
+      for (var dx = -half; dx <= half; dx++) {
+        final x = (centerX + dx).clamp(0, imgW - 1).toInt();
+        final idx = (y * imgW + x) * 4;
+        paint.color = Color.fromARGB(
+          rgba[idx + 3],
+          rgba[idx],
+          rgba[idx + 1],
+          rgba[idx + 2],
+        );
+        canvas.drawRect(
+          Rect.fromLTWH((dx + half) * cellW, (dy + half) * cellH, cellW + 0.5, cellH + 0.5),
+          paint,
+        );
+      }
+    }
+
+    // Center pixel crosshair box
+    canvas.drawRect(
+      Rect.fromLTWH(half * cellW, half * cellH, cellW, cellH),
+      Paint()
+        ..color = Colors.white
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.6,
+    );
+    canvas.drawRect(
+      Rect.fromLTWH(half * cellW - 1, half * cellH - 1, cellW + 2, cellH + 2),
+      Paint()
+        ..color = Colors.black87
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.0,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _LoupeGridPainter oldDelegate) =>
+      oldDelegate.centerX != centerX ||
+      oldDelegate.centerY != centerY ||
+      oldDelegate.rgba != rgba;
+}
+

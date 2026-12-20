@@ -24,18 +24,61 @@ enum StudioTool {
 enum ShapeToolMode {
   off('OFF'),
   line('Line'),
+  dashedLine('Dashed Line'),
   rectangle('Rectangle'),
-  circle('Circle'),
-  polygon('Polygon'),
-  arrow('Arrow'),
-  ellipse('Ellipse'),
   roundedRect('Rounded Rect'),
+  circle('Circle'),
+  ellipse('Ellipse'),
+  triangle('Triangle'),
+  rightTriangle('Right Tri'),
+  diamond('Diamond'),
+  pentagon('Pentagon'),
+  hexagon('Hexagon'),
+  octagon('Octagon'),
+  star5('Star 5'),
+  star8('Star 8'),
+  heart('Heart'),
+  cross('Cross'),
+  arrow('Arrow'),
+  doubleArrow('2-Way Arrow'),
+  crescent('Crescent'),
+  cloud('Cloud'),
   curve('Curve'),
   polyline('Polyline'),
-  speechBubble('Speech Bubble');
+  speechBubble('Speech'),
+  thoughtBubble('Thought'),
+  banner('Banner'),
+  burst('Manga Burst');
 
   const ShapeToolMode(this.label);
   final String label;
+}
+
+enum SelectionCombineMode {
+  replace('New'),
+  add('Add'),
+  subtract('Remove');
+
+  const SelectionCombineMode(this.label);
+  final String label;
+}
+
+class PendingTextOverlay {
+  PendingTextOverlay({
+    required this.text,
+    required this.position,
+    this.fontSize = 56,
+    this.bold = true,
+    this.color = const ui.Color(0xFF111827),
+    this.rotation = 0,
+  });
+
+  String text;
+  ui.Offset position;
+  double fontSize;
+  bool bold;
+  ui.Color color;
+  double rotation;
 }
 
 enum RulerMode {
@@ -225,6 +268,7 @@ class StabilizerSettings {
     this.constant = 25,
     this.fastStrokes = 0,
     this.legacy = false,
+    this.smoothEdges = true,
     this.fadeApplyToBrush = false,
     this.forceFade = false,
     this.fadeStart = 40,
@@ -237,6 +281,7 @@ class StabilizerSettings {
   int constant;
   int fastStrokes;
   bool legacy;
+  bool smoothEdges;
   bool fadeApplyToBrush;
   bool forceFade;
   int fadeStart;

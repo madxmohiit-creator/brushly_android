@@ -5,7 +5,7 @@ import '../models/studio_models.dart';
 class GeometryUtils {
   /// Real-time exponential moving average stabilizer for smooth stylus/touch input.
   static Offset stabilizePoint(Offset current, Offset target, int constant) {
-    final t = 1.0 - (constant.clamp(0, 100) / 115.0);
+    final t = 1.0 - (constant.clamp(0, 100).toDouble() / 115.0);
     return Offset(
       current.dx + (target.dx - current.dx) * t,
       current.dy + (target.dy - current.dy) * t,
@@ -29,6 +29,31 @@ class GeometryUtils {
       current = next;
     }
     return current;
+  }
+
+  /// Builds a silky-smooth path using quadratic Bezier midpoint interpolation
+  /// when [smoothEdges] is enabled, or crisp raw segments when disabled.
+  static void appendPolylineToPath(Path path, List<Offset> pts, {required bool smoothEdges}) {
+    if (pts.isEmpty) return;
+    path.moveTo(pts.first.dx, pts.first.dy);
+    if (pts.length == 1) {
+      path.lineTo(pts.first.dx + 0.1, pts.first.dy + 0.1);
+      return;
+    }
+    if (!smoothEdges || pts.length == 2) {
+      for (var i = 1; i < pts.length; i++) {
+        path.lineTo(pts[i].dx, pts[i].dy);
+      }
+      return;
+    }
+    for (var i = 1; i < pts.length - 1; i++) {
+      final mid = Offset(
+        (pts[i].dx + pts[i + 1].dx) / 2,
+        (pts[i].dy + pts[i + 1].dy) / 2,
+      );
+      path.quadraticBezierTo(pts[i].dx, pts[i].dy, mid.dx, mid.dy);
+    }
+    path.lineTo(pts.last.dx, pts.last.dy);
   }
 
   /// Compute stroke taper multiplier (0..1) along normalized position u (0..1).
@@ -153,7 +178,6 @@ class GeometryUtils {
     final straightDist = (last - first).distance;
     if (pathLen < 24) return null;
 
-    // 1. Line recognition
     if (straightDist / pathLen > (0.94 - (1 - tolerance) * 0.14)) {
       return Path()
         ..moveTo(first.dx, first.dy)
@@ -167,7 +191,6 @@ class GeometryUtils {
       return null;
     }
 
-    // 2. Circle / Ellipse recognition by radial variance
     final cx = (minX + maxX) / 2;
     final cy = (minY + maxY) / 2;
     final rx = w / 2;
@@ -178,12 +201,10 @@ class GeometryUtils {
       final ny = (p.dy - cy) / ry;
       errSum += (math.sqrt(nx * nx + ny * ny) - 1.0).abs();
     }
-    final avgErr = errSum / points.length;
-    if (avgErr < 0.18 + (1 - tolerance) * 0.12) {
+    if (errSum / points.length < 0.18 + (1 - tolerance) * 0.12) {
       return Path()..addOval(Rect.fromLTRB(minX, minY, maxX, maxY));
     }
 
-    // 3. Rectangle recognition by bounding-box edge proximity
     var edgeErr = 0.0;
     for (final p in points) {
       final dx = math.min((p.dx - minX).abs(), (p.dx - maxX).abs()) / w;
@@ -197,7 +218,7 @@ class GeometryUtils {
     return null;
   }
 
-  /// Build clean Path for explicit shape tools.
+  /// Build clean vector Path for all 26 template shapes.
   static Path buildShapePath(
     ShapeToolMode mode,
     Offset start,
@@ -212,38 +233,117 @@ class GeometryUtils {
       case ShapeToolMode.polyline:
         path.moveTo(start.dx, start.dy);
         path.lineTo(end.dx, end.dy);
+      case ShapeToolMode.dashedLine:
+        final dist = (end - start).distance;
+        const dash = 18.0;
+        const gap = 12.0;
+        if (dist > 1) {
+          final dir = (end - start) / dist;
+          for (double d = 0; d < dist; d += dash + gap) {
+            final p0 = start + dir * d;
+            final p1 = start + dir * math.min(d + dash, dist);
+            path.moveTo(p0.dx, p0.dy);
+            path.lineTo(p1.dx, p1.dy);
+          }
+        }
       case ShapeToolMode.rectangle:
         path.addRect(rect);
       case ShapeToolMode.roundedRect:
         path.addRRect(RRect.fromRectAndRadius(rect, Radius.circular(cornerRadius)));
       case ShapeToolMode.circle:
         final side = math.max(rect.width, rect.height);
-        final circleRect = Rect.fromCenter(center: rect.center, width: side, height: side);
-        path.addOval(circleRect);
+        path.addOval(Rect.fromCenter(center: rect.center, width: side, height: side));
       case ShapeToolMode.ellipse:
         path.addOval(rect);
-      case ShapeToolMode.polygon:
-        final c = rect.center;
-        final rx = rect.width / 2;
-        final ry = rect.height / 2;
-        for (var i = 0; i < 6; i++) {
-          final a = -math.pi / 2 + (i * math.pi) / 3;
-          final pt = Offset(c.dx + math.cos(a) * rx, c.dy + math.sin(a) * ry);
-          if (i == 0) {
-            path.moveTo(pt.dx, pt.dy);
-          } else {
-            path.lineTo(pt.dx, pt.dy);
-          }
-        }
+      case ShapeToolMode.triangle:
+        path.moveTo(rect.center.dx, rect.top);
+        path.lineTo(rect.right, rect.bottom);
+        path.lineTo(rect.left, rect.bottom);
+        path.close();
+      case ShapeToolMode.rightTriangle:
+        path.moveTo(rect.left, rect.top);
+        path.lineTo(rect.right, rect.bottom);
+        path.lineTo(rect.left, rect.bottom);
+        path.close();
+      case ShapeToolMode.diamond:
+        path.moveTo(rect.center.dx, rect.top);
+        path.lineTo(rect.right, rect.center.dy);
+        path.lineTo(rect.center.dx, rect.bottom);
+        path.lineTo(rect.left, rect.center.dy);
+        path.close();
+      case ShapeToolMode.pentagon:
+        _addRegularPolygon(path, rect, 5);
+      case ShapeToolMode.hexagon:
+        _addRegularPolygon(path, rect, 6);
+      case ShapeToolMode.octagon:
+        _addRegularPolygon(path, rect, 8);
+      case ShapeToolMode.star5:
+        _addStar(path, rect, 5, 0.45);
+      case ShapeToolMode.star8:
+        _addStar(path, rect, 8, 0.52);
+      case ShapeToolMode.burst:
+        _addStar(path, rect, 14, 0.62);
+      case ShapeToolMode.heart:
+        final w = rect.width;
+        final h = rect.height;
+        final l = rect.left;
+        final t = rect.top;
+        path.moveTo(l + w * 0.5, t + h * 0.25);
+        path.cubicTo(l + w * 0.5, t, l, t, l, t + h * 0.35);
+        path.cubicTo(l, t + h * 0.65, l + w * 0.5, t + h * 0.85, l + w * 0.5, t + h);
+        path.cubicTo(l + w * 0.5, t + h * 0.85, l + w, t + h * 0.65, l + w, t + h * 0.35);
+        path.cubicTo(l + w, t, l + w * 0.5, t, l + w * 0.5, t + h * 0.25);
+        path.close();
+      case ShapeToolMode.cross:
+        final tx = rect.width * 0.32;
+        final ty = rect.height * 0.32;
+        path.moveTo(rect.left + tx, rect.top);
+        path.lineTo(rect.right - tx, rect.top);
+        path.lineTo(rect.right - tx, rect.top + ty);
+        path.lineTo(rect.right, rect.top + ty);
+        path.lineTo(rect.right, rect.bottom - ty);
+        path.lineTo(rect.right - tx, rect.bottom - ty);
+        path.lineTo(rect.right - tx, rect.bottom);
+        path.lineTo(rect.left + tx, rect.bottom);
+        path.lineTo(rect.left + tx, rect.bottom - ty);
+        path.lineTo(rect.left, rect.bottom - ty);
+        path.lineTo(rect.left, rect.top + ty);
+        path.lineTo(rect.left + tx, rect.top + ty);
         path.close();
       case ShapeToolMode.arrow:
         final a = math.atan2(end.dy - start.dy, end.dx - start.dx);
-        final head = 28.0;
+        const head = 28.0;
         path.moveTo(start.dx, start.dy);
         path.lineTo(end.dx, end.dy);
         path.moveTo(end.dx - head * math.cos(a - 0.5), end.dy - head * math.sin(a - 0.5));
         path.lineTo(end.dx, end.dy);
         path.lineTo(end.dx - head * math.cos(a + 0.5), end.dy - head * math.sin(a + 0.5));
+      case ShapeToolMode.doubleArrow:
+        final a = math.atan2(end.dy - start.dy, end.dx - start.dx);
+        const head = 24.0;
+        path.moveTo(start.dx, start.dy);
+        path.lineTo(end.dx, end.dy);
+        path.moveTo(end.dx - head * math.cos(a - 0.5), end.dy - head * math.sin(a - 0.5));
+        path.lineTo(end.dx, end.dy);
+        path.lineTo(end.dx - head * math.cos(a + 0.5), end.dy - head * math.sin(a + 0.5));
+        path.moveTo(start.dx + head * math.cos(a - 0.5), start.dy + head * math.sin(a - 0.5));
+        path.lineTo(start.dx, start.dy);
+        path.lineTo(start.dx + head * math.cos(a + 0.5), start.dy + head * math.sin(a + 0.5));
+      case ShapeToolMode.crescent:
+        final outer = Path()..addOval(rect);
+        final inner = Path()
+          ..addOval(rect.shift(Offset(rect.width * 0.28, -rect.height * 0.06)));
+        return Path.combine(PathOperation.difference, outer, inner);
+      case ShapeToolMode.cloud:
+        final rx = rect.width * 0.28;
+        final ry = rect.height * 0.34;
+        path.addOval(Rect.fromCenter(center: Offset(rect.left + rect.width * 0.28, rect.center.dy + rect.height * 0.1), width: rx * 1.9, height: ry * 1.7));
+        path.addOval(Rect.fromCenter(center: Offset(rect.center.dx, rect.center.dy - rect.height * 0.14), width: rx * 2.1, height: ry * 2.0));
+        path.addOval(Rect.fromCenter(center: Offset(rect.right - rect.width * 0.28, rect.center.dy + rect.height * 0.1), width: rx * 1.9, height: ry * 1.7));
+        path.addRRect(RRect.fromRectAndRadius(
+          Rect.fromLTRB(rect.left + rect.width * 0.14, rect.center.dy, rect.right - rect.width * 0.14, rect.bottom - rect.height * 0.12),
+          Radius.circular(math.max(4, rect.height * 0.14)),
+        ));
       case ShapeToolMode.curve:
         final mid = Offset((start.dx + end.dx) / 2, math.min(start.dy, end.dy) - rect.height * 0.4 - 40);
         path.moveTo(start.dx, start.dy);
@@ -254,8 +354,61 @@ class GeometryUtils {
         path.moveTo(bubble.left + bubble.width * 0.25, bubble.bottom);
         path.lineTo(bubble.left + bubble.width * 0.14, rect.bottom);
         path.lineTo(bubble.left + bubble.width * 0.42, bubble.bottom);
+      case ShapeToolMode.thoughtBubble:
+        final bubble = Rect.fromLTRB(rect.left, rect.top, rect.right, rect.bottom - rect.height * 0.26);
+        path.addOval(bubble);
+        path.addOval(Rect.fromCircle(
+          center: Offset(rect.left + rect.width * 0.3, rect.bottom - rect.height * 0.16),
+          radius: math.max(4, rect.shortestSide * 0.065),
+        ));
+        path.addOval(Rect.fromCircle(
+          center: Offset(rect.left + rect.width * 0.19, rect.bottom - rect.height * 0.05),
+          radius: math.max(3, rect.shortestSide * 0.038),
+        ));
+      case ShapeToolMode.banner:
+        final notch = rect.width * 0.12;
+        path.moveTo(rect.left, rect.top);
+        path.lineTo(rect.right, rect.top);
+        path.lineTo(rect.right - notch, rect.center.dy);
+        path.lineTo(rect.right, rect.bottom);
+        path.lineTo(rect.left, rect.bottom);
+        path.lineTo(rect.left + notch, rect.center.dy);
+        path.close();
     }
     return path;
+  }
+
+  static void _addRegularPolygon(Path path, Rect rect, int sides) {
+    final c = rect.center;
+    final rx = rect.width / 2;
+    final ry = rect.height / 2;
+    for (var i = 0; i < sides; i++) {
+      final a = -math.pi / 2 + (2 * math.pi * i) / sides;
+      final pt = Offset(c.dx + math.cos(a) * rx, c.dy + math.sin(a) * ry);
+      if (i == 0) {
+        path.moveTo(pt.dx, pt.dy);
+      } else {
+        path.lineTo(pt.dx, pt.dy);
+      }
+    }
+    path.close();
+  }
+
+  static void _addStar(Path path, Rect rect, int points, double innerRatio) {
+    final c = rect.center;
+    final rx = rect.width / 2;
+    final ry = rect.height / 2;
+    for (var i = 0; i < points * 2; i++) {
+      final scale = i.isEven ? 1.0 : innerRatio;
+      final a = -math.pi / 2 + (math.pi * i) / points;
+      final pt = Offset(c.dx + math.cos(a) * rx * scale, c.dy + math.sin(a) * ry * scale);
+      if (i == 0) {
+        path.moveTo(pt.dx, pt.dy);
+      } else {
+        path.lineTo(pt.dx, pt.dy);
+      }
+    }
+    path.close();
   }
 
   static String formatRelativeTime(int timestampMs) {
