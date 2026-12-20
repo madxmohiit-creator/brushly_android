@@ -1,0 +1,6 @@
+{
+  "name": "Brushly",
+  "description": "A modern Material 3 digital drawing and illustration studio with multi-project canvases, layers, procedural brushes, symmetry rulers, smart shapes, selections, materials, and filters.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

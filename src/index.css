@@ -1,0 +1,232 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-m3-primary: var(--m3-primary);
+  --color-m3-on-primary: var(--m3-on-primary);
+  --color-m3-primary-container: var(--m3-primary-container);
+  --color-m3-on-primary-container: var(--m3-on-primary-container);
+  --color-m3-surface: var(--m3-surface);
+  --color-m3-surface-dim: var(--m3-surface-dim);
+  --color-m3-surface-container-lowest: var(--m3-surface-container-lowest);
+  --color-m3-surface-container-low: var(--m3-surface-container-low);
+  --color-m3-surface-container: var(--m3-surface-container);
+  --color-m3-surface-container-high: var(--m3-surface-container-high);
+  --color-m3-surface-container-highest: var(--m3-surface-container-highest);
+  --color-m3-on-surface: var(--m3-on-surface);
+  --color-m3-on-surface-variant: var(--m3-on-surface-variant);
+  --color-m3-outline: var(--m3-outline);
+  --color-m3-outline-variant: var(--m3-outline-variant);
+  --color-m3-error: var(--m3-error);
+  --color-m3-canvas-stage: var(--m3-canvas-stage);
+}
+
+:root {
+  --m3-primary: #2554d9;
+  --m3-on-primary: #ffffff;
+  --m3-primary-container: #dde5ff;
+  --m3-on-primary-container: #0b2471;
+  --m3-surface: #f7f8fb;
+  --m3-surface-dim: #e8ebf1;
+  --m3-surface-container-lowest: #ffffff;
+  --m3-surface-container-low: #f1f3f8;
+  --m3-surface-container: #ebeef4;
+  --m3-surface-container-high: #e3e7f0;
+  --m3-surface-container-highest: #dae0eb;
+  --m3-on-surface: #181c24;
+  --m3-on-surface-variant: #4f5767;
+  --m3-outline: #798192;
+  --m3-outline-variant: #d2d7e2;
+  --m3-error: #ba1a1a;
+  --m3-canvas-stage: #d9dde5;
+  color-scheme: light;
+}
+
+.dark {
+  --m3-primary: #93b0ff;
+  --m3-on-primary: #062168;
+  --m3-primary-container: #183a96;
+  --m3-on-primary-container: #dde5ff;
+  --m3-surface: #121419;
+  --m3-surface-dim: #0e1015;
+  --m3-surface-container-lowest: #0d0f13;
+  --m3-surface-container-low: #191c23;
+  --m3-surface-container: #1e222a;
+  --m3-surface-container-high: #262b35;
+  --m3-surface-container-highest: #303642;
+  --m3-on-surface: #e6e9f2;
+  --m3-on-surface-variant: #aab1c2;
+  --m3-outline: #868fa4;
+  --m3-outline-variant: #343b49;
+  --m3-error: #ffb4ab;
+  --m3-canvas-stage: #1d2027;
+  color-scheme: dark;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--m3-surface);
+    color: var(--m3-on-surface);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    overscroll-behavior: none;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--m3-primary);
+    outline-offset: 2px;
+  }
+}
+
+.checker-light {
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(45deg, #e2e6ee 25%, transparent 25%),
+    linear-gradient(-45deg, #e2e6ee 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #e2e6ee 75%),
+    linear-gradient(-45deg, transparent 75%, #e2e6ee 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.checker-dark {
+  background-color: #2b303a;
+  background-image:
+    linear-gradient(45deg, #3c4250 25%, transparent 25%),
+    linear-gradient(-45deg, #3c4250 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #3c4250 75%),
+    linear-gradient(-45deg, transparent 75%, #3c4250 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.checker-selection {
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(45deg, #f3a4b5 25%, transparent 25%),
+    linear-gradient(-45deg, #f3a4b5 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #f3a4b5 75%),
+    linear-gradient(-45deg, transparent 75%, #f3a4b5 75%);
+  background-size: 10px 10px;
+  background-position: 0 0, 0 5px, 5px -5px, -5px 0;
+}
+
+.checker-sm {
+  background-color: #ffffff;
+  background-image:
+    linear-gradient(45deg, #d7dce6 25%, transparent 25%),
+    linear-gradient(-45deg, #d7dce6 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #d7dce6 75%),
+    linear-gradient(-45deg, transparent 75%, #d7dce6 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 0 4px, 4px -4px, -4px 0;
+}
+
+/* Custom M3 Range Sliders */
+input[type="range"].m3-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 9999px;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].m3-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2.5px solid var(--m3-primary);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].m3-range::-webkit-slider-thumb:hover {
+  transform: scale(1.12);
+}
+
+input[type="range"].m3-range::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 2.5px solid var(--m3-primary);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+/* Quiet scrollbars */
+.thin-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--m3-outline) 35%, transparent);
+  border-radius: 9999px;
+}
+
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--m3-outline) 60%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+.m3-popover-enter {
+  animation: m3PopIn 160ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes m3PopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.m3-sheet-enter {
+  animation: m3SheetIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@keyframes m3SheetIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
