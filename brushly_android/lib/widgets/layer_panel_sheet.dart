@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import '../data/presets.dart';
 import '../models/studio_models.dart';
+import 'brushly_tip.dart';
 
 class LayerPanelSheet extends StatelessWidget {
   const LayerPanelSheet({
@@ -68,10 +69,26 @@ class LayerPanelSheet extends StatelessWidget {
                     style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
                   ),
                   const Spacer(),
-                  IconButton(tooltip: 'Add layer', icon: const Icon(Icons.add), onPressed: onAddLayer),
-                  IconButton(tooltip: 'Duplicate layer', icon: const Icon(Icons.copy_all_outlined), onPressed: onDuplicateLayer),
-                  IconButton(tooltip: 'Import image layer', icon: const Icon(Icons.add_photo_alternate_outlined), onPressed: onImportImageLayer),
-                  IconButton(tooltip: 'FX Filters', icon: const Icon(Icons.auto_fix_high), onPressed: onOpenFilters),
+                  BrushlyTip(
+                    title: 'Add Layer',
+                    description: 'Creates a new transparent layer above the active layer.',
+                    child: IconButton(icon: const Icon(Icons.add), onPressed: onAddLayer),
+                  ),
+                  BrushlyTip(
+                    title: 'Duplicate Layer',
+                    description: 'Makes an exact copy of the currently selected layer.',
+                    child: IconButton(icon: const Icon(Icons.copy_all_outlined), onPressed: onDuplicateLayer),
+                  ),
+                  BrushlyTip(
+                    title: 'Import Image',
+                    description: 'Adds a photo from your device as a new layer.',
+                    child: IconButton(icon: const Icon(Icons.add_photo_alternate_outlined), onPressed: onImportImageLayer),
+                  ),
+                  BrushlyTip(
+                    title: 'FX Filters',
+                    description: 'Adjust brightness, contrast, saturation, blur, grayscale, or invert.',
+                    child: IconButton(icon: const Icon(Icons.auto_fix_high), onPressed: onOpenFilters),
+                  ),
                 ],
               ),
               const SizedBox(height: 6),
@@ -80,18 +97,38 @@ class LayerPanelSheet extends StatelessWidget {
                 scrollDirection: Axis.horizontal,
                 child: Row(
                   children: [
-                    ActionChip(label: const Text('Clear'), onPressed: onClearLayer),
+                    BrushlyTip(
+                      title: 'Clear Layer',
+                      description: 'Erases all artwork on the active layer without deleting it.',
+                      child: ActionChip(label: const Text('Clear'), onPressed: onClearLayer),
+                    ),
                     const SizedBox(width: 6),
-                    ActionChip(label: const Text('Merge Down'), onPressed: onMergeDown),
+                    BrushlyTip(
+                      title: 'Merge Down',
+                      description: 'Combines the active layer with the layer directly below it.',
+                      child: ActionChip(label: const Text('Merge Down'), onPressed: onMergeDown),
+                    ),
                     const SizedBox(width: 6),
-                    ActionChip(label: const Text('Flip H'), onPressed: () => onFlipCanvas(true)),
+                    BrushlyTip(
+                      title: 'Flip Horizontal',
+                      description: 'Mirrors the entire canvas left-to-right.',
+                      child: ActionChip(label: const Text('Flip H'), onPressed: () => onFlipCanvas(true)),
+                    ),
                     const SizedBox(width: 6),
-                    ActionChip(label: const Text('Flip V'), onPressed: () => onFlipCanvas(false)),
+                    BrushlyTip(
+                      title: 'Flip Vertical',
+                      description: 'Mirrors the entire canvas top-to-bottom.',
+                      child: ActionChip(label: const Text('Flip V'), onPressed: () => onFlipCanvas(false)),
+                    ),
                     const SizedBox(width: 6),
-                    ActionChip(
-                      avatar: const Icon(Icons.delete_outline, size: 16),
-                      label: const Text('Delete'),
-                      onPressed: layers.length > 1 ? onDeleteLayer : null,
+                    BrushlyTip(
+                      title: 'Delete Layer',
+                      description: 'Removes the active layer (keeps at least 1 layer).',
+                      child: ActionChip(
+                        avatar: const Icon(Icons.delete_outline, size: 16),
+                        label: const Text('Delete'),
+                        onPressed: layers.length > 1 ? onDeleteLayer : null,
+                      ),
                     ),
                   ],
                 ),
@@ -186,32 +223,44 @@ class LayerPanelSheet extends StatelessWidget {
               // Bottom strip: Clipping Mask, Alpha Lock, Blend Mode
               Row(
                 children: [
-                  FilterChip(
-                    label: const Text('Clip'),
-                    selected: active.clippingMask,
-                    onSelected: (_) => onToggleClipping(),
+                  BrushlyTip(
+                    title: 'Clipping Mask',
+                    description: 'Limits this layer to appear only inside painted pixels of the layer below.',
+                    child: FilterChip(
+                      label: const Text('Clip'),
+                      selected: active.clippingMask,
+                      onSelected: (_) => onToggleClipping(),
+                    ),
                   ),
                   const SizedBox(width: 8),
-                  FilterChip(
-                    label: const Text('α Lock'),
-                    selected: active.alphaLock,
-                    onSelected: (_) => onToggleAlphaLock(),
+                  BrushlyTip(
+                    title: 'Alpha Lock',
+                    description: 'Locks transparent pixels so you only recolor existing strokes on this layer.',
+                    child: FilterChip(
+                      label: const Text('α Lock'),
+                      selected: active.alphaLock,
+                      onSelected: (_) => onToggleAlphaLock(),
+                    ),
                   ),
                   const SizedBox(width: 10),
                   Expanded(
-                    child: DropdownButtonFormField<String>(
-                      initialValue: active.blendModeId,
-                      decoration: const InputDecoration(
-                        isDense: true,
-                        border: OutlineInputBorder(),
-                        contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    child: BrushlyTip(
+                      title: 'Blend Mode',
+                      description: 'Controls how this layer mixes with colors underneath (Normal, Multiply, Screen, etc.).',
+                      child: DropdownButtonFormField<String>(
+                        initialValue: active.blendModeId,
+                        decoration: const InputDecoration(
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                          contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                        ),
+                        items: kBlendModes
+                            .map((m) => DropdownMenuItem(value: m.id, child: Text(m.label)))
+                            .toList(),
+                        onChanged: (v) {
+                          if (v != null) onBlendModeChanged(v);
+                        },
                       ),
-                      items: kBlendModes
-                          .map((m) => DropdownMenuItem(value: m.id, child: Text(m.label)))
-                          .toList(),
-                      onChanged: (v) {
-                        if (v != null) onBlendModeChanged(v);
-                      },
                     ),
                   ),
                 ],
@@ -227,11 +276,15 @@ class LayerPanelSheet extends StatelessWidget {
                   for (final pct in [25, 50, 100])
                     Padding(
                       padding: const EdgeInsets.only(left: 6),
-                      child: ChoiceChip(
-                        visualDensity: VisualDensity.compact,
-                        label: Text('$pct%', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
-                        selected: (active.opacity * 100).round() == pct,
-                        onSelected: (_) => onOpacityChanged(pct / 100.0),
+                      child: BrushlyTip(
+                        title: 'Set $pct% Opacity',
+                        description: 'Quickly sets the active layer transparency to $pct%.',
+                        child: ChoiceChip(
+                          visualDensity: VisualDensity.compact,
+                          label: Text('$pct%', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+                          selected: (active.opacity * 100).round() == pct,
+                          onSelected: (_) => onOpacityChanged(pct / 100.0),
+                        ),
                       ),
                     ),
                 ],

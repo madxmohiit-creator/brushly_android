@@ -11,6 +11,7 @@ import '../utils/geometry.dart';
 import '../utils/raster_ops.dart';
 import '../utils/storage.dart';
 import '../widgets/brush_library_sheet.dart';
+import '../widgets/brushly_tip.dart';
 import '../widgets/color_picker_sheet.dart';
 import '../widgets/layer_panel_sheet.dart';
 import '../widgets/pattern_painter.dart';
@@ -80,9 +81,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
   // Magic Wand & Paint Bucket state
   SelectionCombineMode _selCombineMode = SelectionCombineMode.replace;
-  int _wandTolerance = 28;
+  int _wandTolerance = 26;
   bool _wandGapRecognition = true;
-  int _bucketTolerance = 32;
+  int _bucketTolerance = 26;
   int _bucketExpandPx = 1;
   bool _bucketGapRecognition = true;
   Uint8List? _selectionMask;
@@ -642,7 +643,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
   Future<void> _runMagicWandAt(Offset pt) async {
     final flat = await _flattenCanvas(includeBg: true);
-    final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 420);
+    final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 780);
     flat.dispose();
     if (!mounted) return;
 
@@ -663,6 +664,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       startY: sy,
       tolerance: _wandTolerance,
       gapRecognition: _wandGapRecognition,
+      smartEdge: true,
     );
 
     Uint8List merged;
@@ -710,18 +712,21 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
   Future<void> _runBucketFillAt(Offset pt) async {
     final flat = await _flattenCanvas(includeBg: true);
-    final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 480);
+    final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 840);
     flat.dispose();
     if (!mounted) return;
 
-    final sx = ((pt.dx / _canvasSize.width) * raster.width)
-        .floor()
-        .clamp(0, raster.width - 1)
-        .toInt();
-    final sy = ((pt.dy / _canvasSize.height) * raster.height)
-        .floor()
-        .clamp(0, raster.height - 1)
-        .toInt();
+    // Detect if the tapped spot on the active layer is transparent so we can
+    // paint UNDER anti-aliased outlines (BlendMode.dstOver) for ZERO white halo!
+    final activeImg = _activeLayer.image;
+    final nx = (pt.dx / _canvasSize.width).clamp(0.0, 1.0).toDouble();
+    final ny = (pt.dy / _canvasSize.height).clamp(0.0, 1.0).toDouble();
+    final underStroke = activeImg != null
+        ? await RasterOps.isPixelTransparent(activeImg, nx, ny)
+        : true;
+
+    final sx = (nx * raster.width).floor().clamp(0, raster.width - 1).toInt();
+    final sy = (ny * raster.height).floor().clamp(0, raster.height - 1).toInt();
 
     final mask = RasterOps.computeFloodMask(
       rgba: raster.rgba,
@@ -732,6 +737,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       tolerance: _bucketTolerance,
       expandPx: _bucketExpandPx,
       gapRecognition: _bucketGapRecognition,
+      smartEdge: true,
+      fringeBleed: underStroke ? 2 : 1,
     );
 
     final scaleX = _canvasSize.width / raster.width;
@@ -750,7 +757,10 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       Paint()
         ..color = _brushColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble())
         ..style = PaintingStyle.fill
-        ..isAntiAlias = false,
+        ..isAntiAlias = false
+        ..blendMode = (underStroke && !_activeLayer.alphaLock)
+            ? ui.BlendMode.dstOver
+            : ui.BlendMode.srcOver,
     );
   }
 
@@ -1214,59 +1224,95 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                           child: Row(
                             children: [
-                              IconButton(
-                                tooltip: 'Undo',
-                                icon: const Icon(Icons.undo),
-                                onPressed: _undoStack.isEmpty ? null : _undo,
+                              BrushlyTip(
+                                title: 'Undo',
+                                description: 'Reverts your last drawing or editing action.',
+                                preferBelow: true,
+                                child: IconButton(
+                                  icon: const Icon(Icons.undo),
+                                  onPressed: _undoStack.isEmpty ? null : _undo,
+                                ),
                               ),
-                              IconButton(
-                                tooltip: 'Redo',
-                                icon: const Icon(Icons.redo),
-                                onPressed: _redoStack.isEmpty ? null : _redo,
+                              BrushlyTip(
+                                title: 'Redo',
+                                description: 'Restores the last action you undid.',
+                                preferBelow: true,
+                                child: IconButton(
+                                  icon: const Icon(Icons.redo),
+                                  onPressed: _redoStack.isEmpty ? null : _redo,
+                                ),
                               ),
                               const SizedBox(width: 4),
-                              IconButton(
-                                tooltip: 'View & Grid Settings',
-                                icon: const Icon(Icons.tune),
-                                onPressed: _openViewSettings,
-                              ),
-                              IconButton(
-                                tooltip: 'Selection',
-                                icon: const Icon(Icons.select_all),
-                                onPressed: _openSelectionMenu,
-                              ),
-                              IconButton(
-                                tooltip: 'Stabilizer & Fade',
-                                icon: const Icon(Icons.gesture),
-                                onPressed: _openStabilizerSheet,
-                              ),
-                              IconButton(
-                                tooltip: 'Shape Tool',
-                                icon: Icon(
-                                  Icons.category_outlined,
-                                  color: _shapeMode != ShapeToolMode.off ? scheme.primary : null,
+                              BrushlyTip(
+                                title: 'View & Grid Settings',
+                                description: 'Toggle Grid, Manga Guides, Reference Window, Smooth Edges, Zoom mode, and Dark/Light UI.',
+                                preferBelow: true,
+                                child: IconButton(
+                                  icon: const Icon(Icons.tune),
+                                  onPressed: _openViewSettings,
                                 ),
-                                onPressed: _openShapeSheet,
                               ),
-                              IconButton(
-                                tooltip: 'Ruler & Symmetry',
-                                icon: Icon(
-                                  Icons.straighten,
-                                  color: (_rulerMode != RulerMode.off || _symmetryMode != SymmetryMode.off)
-                                      ? scheme.primary
-                                      : null,
+                              BrushlyTip(
+                                title: 'Selection Menu',
+                                description: 'Select All, Invert Selection, Remove Selection, or Clear Layer.',
+                                preferBelow: true,
+                                child: IconButton(
+                                  icon: const Icon(Icons.select_all),
+                                  onPressed: _openSelectionMenu,
                                 ),
-                                onPressed: _openRulerSheet,
                               ),
-                              IconButton(
-                                tooltip: 'Materials',
-                                icon: const Icon(Icons.texture),
-                                onPressed: _openMaterialsSheet,
+                              BrushlyTip(
+                                title: 'Stabilizer & Smooth Edges',
+                                description: 'Smooths shaky strokes and lets you toggle anti-aliased Smooth Edges and fade taper.',
+                                preferBelow: true,
+                                child: IconButton(
+                                  icon: const Icon(Icons.gesture),
+                                  onPressed: _openStabilizerSheet,
+                                ),
                               ),
-                              IconButton(
-                                tooltip: 'Save to Android Photos',
-                                icon: const Icon(Icons.save_alt),
-                                onPressed: _exportToAndroidPhotos,
+                              BrushlyTip(
+                                title: 'Shape Tool',
+                                description: 'Pick from 26 template shapes (lines, polygons, stars, hearts, clouds, manga bursts).',
+                                preferBelow: true,
+                                child: IconButton(
+                                  icon: Icon(
+                                    Icons.category_outlined,
+                                    color: _shapeMode != ShapeToolMode.off ? scheme.primary : null,
+                                  ),
+                                  onPressed: _openShapeSheet,
+                                ),
+                              ),
+                              BrushlyTip(
+                                title: 'Ruler & Symmetry',
+                                description: 'Snap strokes to straight, circle, or radial rulers, or draw mirrored kaleidoscope art.',
+                                preferBelow: true,
+                                child: IconButton(
+                                  icon: Icon(
+                                    Icons.straighten,
+                                    color: (_rulerMode != RulerMode.off || _symmetryMode != SymmetryMode.off)
+                                        ? scheme.primary
+                                        : null,
+                                  ),
+                                  onPressed: _openRulerSheet,
+                                ),
+                              ),
+                              BrushlyTip(
+                                title: 'Materials & Textures',
+                                description: 'Stamp royalty-free patterns or import your own custom image onto the canvas.',
+                                preferBelow: true,
+                                child: IconButton(
+                                  icon: const Icon(Icons.texture),
+                                  onPressed: _openMaterialsSheet,
+                                ),
+                              ),
+                              BrushlyTip(
+                                title: 'Save to Photos',
+                                description: 'Exports your finished artwork directly to Android Photos (Pictures/Brushly).',
+                                preferBelow: true,
+                                child: IconButton(
+                                  icon: const Icon(Icons.save_alt),
+                                  onPressed: _exportToAndroidPhotos,
+                                ),
                               ),
                             ],
                           ),
@@ -1317,18 +1363,26 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                 children: [
                                   Row(
                                     children: [
-                                      SizedBox(
-                                        width: 44,
-                                        child: Text(
-                                          '${_brushSize.round()}px',
-                                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                      BrushlyTip(
+                                        title: 'Brush Size',
+                                        description: 'Controls the stroke width in pixels for Brush, Eraser, and Blur.',
+                                        child: SizedBox(
+                                          width: 44,
+                                          child: Text(
+                                            '${_brushSize.round()}px',
+                                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                          ),
                                         ),
                                       ),
-                                      IconButton(
-                                        iconSize: 18,
-                                        visualDensity: VisualDensity.compact,
-                                        icon: const Icon(Icons.remove_circle_outline),
-                                        onPressed: () => setState(() => _brushSize = (_brushSize - 2).clamp(1.0, 200.0).toDouble()),
+                                      BrushlyTip(
+                                        title: 'Smaller Brush',
+                                        description: 'Decreases brush size by 2px.',
+                                        child: IconButton(
+                                          iconSize: 18,
+                                          visualDensity: VisualDensity.compact,
+                                          icon: const Icon(Icons.remove_circle_outline),
+                                          onPressed: () => setState(() => _brushSize = (_brushSize - 2).clamp(1.0, 200.0).toDouble()),
+                                        ),
                                       ),
                                       Expanded(
                                         child: Slider(
@@ -1338,28 +1392,40 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                           onChanged: (v) => setState(() => _brushSize = v),
                                         ),
                                       ),
-                                      IconButton(
-                                        iconSize: 18,
-                                        visualDensity: VisualDensity.compact,
-                                        icon: const Icon(Icons.add_circle_outline),
-                                        onPressed: () => setState(() => _brushSize = (_brushSize + 2).clamp(1.0, 200.0).toDouble()),
+                                      BrushlyTip(
+                                        title: 'Larger Brush',
+                                        description: 'Increases brush size by 2px.',
+                                        child: IconButton(
+                                          iconSize: 18,
+                                          visualDensity: VisualDensity.compact,
+                                          icon: const Icon(Icons.add_circle_outline),
+                                          onPressed: () => setState(() => _brushSize = (_brushSize + 2).clamp(1.0, 200.0).toDouble()),
+                                        ),
                                       ),
                                     ],
                                   ),
                                   Row(
                                     children: [
-                                      SizedBox(
-                                        width: 44,
-                                        child: Text(
-                                          '${(_brushOpacity * 100).round()}%',
-                                          style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                      BrushlyTip(
+                                        title: 'Opacity',
+                                        description: 'Controls how solid or see-through your brush, bucket fill, or blur stroke is.',
+                                        child: SizedBox(
+                                          width: 44,
+                                          child: Text(
+                                            '${(_brushOpacity * 100).round()}%',
+                                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                          ),
                                         ),
                                       ),
-                                      IconButton(
-                                        iconSize: 18,
-                                        visualDensity: VisualDensity.compact,
-                                        icon: const Icon(Icons.remove_circle_outline),
-                                        onPressed: () => setState(() => _brushOpacity = (_brushOpacity - 0.05).clamp(0.05, 1.0).toDouble()),
+                                      BrushlyTip(
+                                        title: 'Lower Opacity',
+                                        description: 'Reduces tool opacity by 5%.',
+                                        child: IconButton(
+                                          iconSize: 18,
+                                          visualDensity: VisualDensity.compact,
+                                          icon: const Icon(Icons.remove_circle_outline),
+                                          onPressed: () => setState(() => _brushOpacity = (_brushOpacity - 0.05).clamp(0.05, 1.0).toDouble()),
+                                        ),
                                       ),
                                       Expanded(
                                         child: Slider(
@@ -1369,11 +1435,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                           onChanged: (v) => setState(() => _brushOpacity = v),
                                         ),
                                       ),
-                                      IconButton(
-                                        iconSize: 18,
-                                        visualDensity: VisualDensity.compact,
-                                        icon: const Icon(Icons.add_circle_outline),
-                                        onPressed: () => setState(() => _brushOpacity = (_brushOpacity + 0.05).clamp(0.05, 1.0).toDouble()),
+                                      BrushlyTip(
+                                        title: 'Higher Opacity',
+                                        description: 'Increases tool opacity by 5%.',
+                                        child: IconButton(
+                                          iconSize: 18,
+                                          visualDensity: VisualDensity.compact,
+                                          icon: const Icon(Icons.add_circle_outline),
+                                          onPressed: () => setState(() => _brushOpacity = (_brushOpacity + 0.05).clamp(0.05, 1.0).toDouble()),
+                                        ),
                                       ),
                                     ],
                                   ),
@@ -1392,76 +1462,99 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                             child: Row(
                               mainAxisAlignment: MainAxisAlignment.spaceAround,
                               children: [
-                                IconButton(
-                                  tooltip: 'Swap Brush/Eraser',
-                                  icon: Icon(
-                                    _activeTool == StudioTool.eraser ? Icons.cleaning_services : Icons.swap_horiz,
-                                  ),
-                                  onPressed: () => setState(() {
-                                    _activeTool = _activeTool == StudioTool.eraser
-                                        ? StudioTool.brush
-                                        : StudioTool.eraser;
-                                  }),
-                                ),
-                                IconButton(
-                                  tooltip: 'Tools',
-                                  icon: Icon(_toolIcon(_activeTool), color: scheme.primary),
-                                  onPressed: _openToolPicker,
-                                ),
-                                InkWell(
-                                  onTap: _openBrushLibrary,
-                                  borderRadius: BorderRadius.circular(20),
-                                  child: Container(
-                                    width: 36,
-                                    height: 36,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      border: Border.all(color: scheme.outline),
-                                      color: scheme.surfaceContainerLowest,
+                                BrushlyTip(
+                                  title: 'Quick Swap Brush / Eraser',
+                                  description: 'Instantly toggles between Brush and Eraser.',
+                                  child: IconButton(
+                                    icon: Icon(
+                                      _activeTool == StudioTool.eraser ? Icons.cleaning_services : Icons.swap_horiz,
                                     ),
-                                    alignment: Alignment.center,
-                                    child: Text(
-                                      '${_brushSize.round()}',
-                                      style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
-                                    ),
+                                    onPressed: () => setState(() {
+                                      _activeTool = _activeTool == StudioTool.eraser
+                                          ? StudioTool.brush
+                                          : StudioTool.eraser;
+                                    }),
                                   ),
                                 ),
-                                InkWell(
-                                  onTap: _openColorPicker,
-                                  borderRadius: BorderRadius.circular(10),
-                                  child: Container(
-                                    width: 30,
-                                    height: 30,
-                                    decoration: BoxDecoration(
-                                      color: _brushColor,
-                                      borderRadius: BorderRadius.circular(8),
-                                      border: Border.all(color: scheme.outline),
+                                BrushlyTip(
+                                  title: 'Tool Picker (${_activeTool.label})',
+                                  description: _toolDescription(_activeTool),
+                                  child: IconButton(
+                                    icon: Icon(_toolIcon(_activeTool), color: scheme.primary),
+                                    onPressed: _openToolPicker,
+                                  ),
+                                ),
+                                BrushlyTip(
+                                  title: 'Brush Library',
+                                  description: 'Browse, customize, and duplicate brushes (tap to open).',
+                                  child: InkWell(
+                                    onTap: _openBrushLibrary,
+                                    borderRadius: BorderRadius.circular(20),
+                                    child: Container(
+                                      width: 36,
+                                      height: 36,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        border: Border.all(color: scheme.outline),
+                                        color: scheme.surfaceContainerLowest,
+                                      ),
+                                      alignment: Alignment.center,
+                                      child: Text(
+                                        '${_brushSize.round()}',
+                                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+                                      ),
                                     ),
                                   ),
                                 ),
-                                IconButton(
-                                  tooltip: _uiCollapsed ? 'Show UI' : 'Hide UI',
-                                  icon: Icon(_uiCollapsed ? Icons.expand_less : Icons.expand_more),
-                                  onPressed: () => setState(() => _uiCollapsed = !_uiCollapsed),
-                                ),
-                                IconButton(
-                                  tooltip: 'Layers',
-                                  icon: Badge(
-                                    label: Text('${_layers.length}'),
-                                    child: const Icon(Icons.layers_outlined),
+                                BrushlyTip(
+                                  title: 'Color Picker',
+                                  description: 'Choose your drawing color or save colors to your palette.',
+                                  child: InkWell(
+                                    onTap: _openColorPicker,
+                                    borderRadius: BorderRadius.circular(10),
+                                    child: Container(
+                                      width: 30,
+                                      height: 30,
+                                      decoration: BoxDecoration(
+                                        color: _brushColor,
+                                        borderRadius: BorderRadius.circular(8),
+                                        border: Border.all(color: scheme.outline),
+                                      ),
+                                    ),
                                   ),
-                                  onPressed: _openLayersSheet,
                                 ),
-                                IconButton(
-                                  tooltip: 'Save & Return to Canvases',
-                                  icon: _saving
-                                      ? const SizedBox(
-                                          width: 18,
-                                          height: 18,
-                                          child: CircularProgressIndicator(strokeWidth: 2),
-                                        )
-                                      : const Icon(Icons.arrow_back),
-                                  onPressed: _saving ? null : _saveAndExit,
+                                BrushlyTip(
+                                  title: _uiCollapsed ? 'Show Toolbars' : 'Hide Toolbars',
+                                  description: 'Collapses or expands toolbars for a larger drawing view.',
+                                  child: IconButton(
+                                    icon: Icon(_uiCollapsed ? Icons.expand_less : Icons.expand_more),
+                                    onPressed: () => setState(() => _uiCollapsed = !_uiCollapsed),
+                                  ),
+                                ),
+                                BrushlyTip(
+                                  title: 'Layers (${_layers.length})',
+                                  description: 'Add, reorder, blend, mask, flip, or change opacity of layers.',
+                                  child: IconButton(
+                                    icon: Badge(
+                                      label: Text('${_layers.length}'),
+                                      child: const Icon(Icons.layers_outlined),
+                                    ),
+                                    onPressed: _openLayersSheet,
+                                  ),
+                                ),
+                                BrushlyTip(
+                                  title: 'Save & Back',
+                                  description: 'Saves your progress and returns to Canvases.',
+                                  child: IconButton(
+                                    icon: _saving
+                                        ? const SizedBox(
+                                            width: 18,
+                                            height: 18,
+                                            child: CircularProgressIndicator(strokeWidth: 2),
+                                          )
+                                        : const Icon(Icons.arrow_back),
+                                    onPressed: _saving ? null : _saveAndExit,
+                                  ),
                                 ),
                               ],
                             ),
@@ -1494,6 +1587,24 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
         StudioTool.canvas => Icons.crop_rotate,
       };
 
+  String _toolDescription(StudioTool t) => switch (t) {
+        StudioTool.transform => 'Drag to move the active layer around the canvas.',
+        StudioTool.magicWand => 'Tap any area to smart-select edges inside outlines (supports Add, Remove & Gap Recognition).',
+        StudioTool.lasso => 'Draw a freehand loop to select an area (pauses Shape Tool while active).',
+        StudioTool.filter => 'Open brightness, contrast, saturation, blur, grayscale & invert adjustments.',
+        StudioTool.brush => 'Draw smooth strokes with your selected brush and color.',
+        StudioTool.eraser => 'Erase pixels cleanly on the active layer.',
+        StudioTool.smudge => 'Drag to gently soften and blend nearby strokes.',
+        StudioTool.blur => 'Brush directly over existing artwork to softly blur background details.',
+        StudioTool.specialPen => 'Draw decorative and specialty strokes with custom brush settings.',
+        StudioTool.bucket => 'Smart flood fill using edge detection to fill cleanly inside shapes with zero white gap.',
+        StudioTool.vector => 'Draw clean crisp lines and curves for sharp illustrations.',
+        StudioTool.text => 'Add text, then drag, resize, and rotate it before applying to the layer.',
+        StudioTool.frameDivider => 'Insert evenly spaced manga/comic panel borders.',
+        StudioTool.eyedropper => 'Hold and drag across the canvas to preview and pick any color.',
+        StudioTool.canvas => 'Open view, grid, manga guides, smooth edges, and theme settings.',
+      };
+
   void _openToolPicker() {
     showModalBottomSheet<void>(
       context: context,
@@ -1507,28 +1618,32 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
           childAspectRatio: 1.5,
           children: StudioTool.values.map((tool) {
             final selected = tool == _activeTool;
-            return FilledButton.tonalIcon(
-              style: FilledButton.styleFrom(
-                backgroundColor: selected
-                    ? Theme.of(context).colorScheme.primaryContainer
-                    : null,
+            return BrushlyTip(
+              title: tool.label,
+              description: _toolDescription(tool),
+              child: FilledButton.tonalIcon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: selected
+                      ? Theme.of(context).colorScheme.primaryContainer
+                      : null,
+                ),
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  if (tool == StudioTool.filter) {
+                    _openFilterModal();
+                  } else if (tool == StudioTool.text) {
+                    _openTextModal();
+                  } else if (tool == StudioTool.frameDivider) {
+                    _openFrameModal();
+                  } else if (tool == StudioTool.canvas) {
+                    _openViewSettings();
+                  } else {
+                    _setActiveTool(tool);
+                  }
+                },
+                icon: Icon(_toolIcon(tool), size: 18),
+                label: Text(tool.label, style: const TextStyle(fontSize: 11), overflow: TextOverflow.ellipsis),
               ),
-              onPressed: () {
-                Navigator.of(context).pop();
-                if (tool == StudioTool.filter) {
-                  _openFilterModal();
-                } else if (tool == StudioTool.text) {
-                  _openTextModal();
-                } else if (tool == StudioTool.frameDivider) {
-                  _openFrameModal();
-                } else if (tool == StudioTool.canvas) {
-                  _openViewSettings();
-                } else {
-                  _setActiveTool(tool);
-                }
-              },
-              icon: Icon(_toolIcon(tool), size: 18),
-              label: Text(tool.label, style: const TextStyle(fontSize: 11), overflow: TextOverflow.ellipsis),
             );
           }).toList(),
         ),
@@ -2603,27 +2718,37 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
             Row(
               children: [
                 Expanded(
-                  child: SegmentedButton<SelectionCombineMode>(
-                    showSelectedIcon: false,
-                    segments: SelectionCombineMode.values
-                        .map((m) => ButtonSegment(
-                              value: m,
-                              label: Text(m.label, style: const TextStyle(fontSize: 11)),
-                            ))
-                        .toList(),
-                    selected: {_selCombineMode},
-                    onSelectionChanged: (s) => setState(() => _selCombineMode = s.first),
+                  child: BrushlyTip(
+                    title: 'Selection Mode',
+                    description: 'New replaces selection, Add expands it, and Remove cuts out areas.',
+                    child: SegmentedButton<SelectionCombineMode>(
+                      showSelectedIcon: false,
+                      segments: SelectionCombineMode.values
+                          .map((m) => ButtonSegment(
+                                value: m,
+                                label: Text(m.label, style: const TextStyle(fontSize: 11)),
+                              ))
+                          .toList(),
+                      selected: {_selCombineMode},
+                      onSelectionChanged: (s) => setState(() => _selCombineMode = s.first),
+                    ),
                   ),
                 ),
-                IconButton(
-                  tooltip: 'Clear Selection',
-                  icon: const Icon(Icons.deselect, size: 20),
-                  onPressed: _selectionDisplayPath == null ? null : _clearSelection,
+                BrushlyTip(
+                  title: 'Clear Selection',
+                  description: 'Removes the active marching-ants selection outline.',
+                  child: IconButton(
+                    icon: const Icon(Icons.deselect, size: 20),
+                    onPressed: _selectionDisplayPath == null ? null : _clearSelection,
+                  ),
                 ),
-                IconButton(
-                  tooltip: 'Magic Wand Settings',
-                  icon: const Icon(Icons.settings, size: 20),
-                  onPressed: _openWandSettingsDialog,
+                BrushlyTip(
+                  title: 'Magic Wand Settings',
+                  description: 'Adjust color edge sensitivity (tolerance) and Gap Recognition.',
+                  child: IconButton(
+                    icon: const Icon(Icons.settings, size: 20),
+                    onPressed: _openWandSettingsDialog,
+                  ),
                 ),
               ],
             ),
@@ -2631,9 +2756,13 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
               children: [
                 const SizedBox(width: 4),
                 const Expanded(
-                  child: Text(
-                    'Gap Recognition',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  child: BrushlyTip(
+                    title: 'Gap Recognition',
+                    description: 'Bridges tiny open breaks in lineart without shrinking solid borders.',
+                    child: Text(
+                      'Gap Recognition',
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                    ),
                   ),
                 ),
                 Text(
@@ -2641,9 +2770,13 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                   style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
                 ),
                 const SizedBox(width: 6),
-                Switch(
-                  value: _wandGapRecognition,
-                  onChanged: (v) => setState(() => _wandGapRecognition = v),
+                BrushlyTip(
+                  title: 'Toggle Gap Recognition',
+                  description: 'Turns automatic line-gap closing ON or OFF for Magic Wand.',
+                  child: Switch(
+                    value: _wandGapRecognition,
+                    onChanged: (v) => setState(() => _wandGapRecognition = v),
+                  ),
                 ),
               ],
             ),
@@ -2714,7 +2847,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         child: Row(
           children: [
-            Text('Tol $_bucketTolerance', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+            BrushlyTip(
+              title: 'Edge Tolerance',
+              description: 'How closely colors must match to fill. Smart edge detection still stops at colored outlines.',
+              child: Text('Tol $_bucketTolerance', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+            ),
             Expanded(
               child: Slider(
                 min: 4,
@@ -2723,7 +2860,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                 onChanged: (v) => setState(() => _bucketTolerance = v.round()),
               ),
             ),
-            Text('Exp ${_bucketExpandPx}px', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+            BrushlyTip(
+              title: 'Expand Fill',
+              description: 'Extends the fill slightly under borders to eliminate thin white seams.',
+              child: Text('Exp ${_bucketExpandPx}px', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+            ),
             SizedBox(
               width: 92,
               child: Slider(
@@ -2734,15 +2875,18 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                 onChanged: (v) => setState(() => _bucketExpandPx = v.round()),
               ),
             ),
-            IconButton(
-              tooltip: _bucketGapRecognition ? 'Gap Close ON' : 'Gap Close OFF',
-              visualDensity: VisualDensity.compact,
-              icon: Icon(
-                Icons.join_inner,
-                size: 18,
-                color: _bucketGapRecognition ? scheme.primary : scheme.onSurfaceVariant,
+            BrushlyTip(
+              title: _bucketGapRecognition ? 'Gap Close: ON' : 'Gap Close: OFF',
+              description: 'Uses morphological closing to seal small lineart gaps without adding white halos.',
+              child: IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  Icons.join_inner,
+                  size: 18,
+                  color: _bucketGapRecognition ? scheme.primary : scheme.onSurfaceVariant,
+                ),
+                onPressed: () => setState(() => _bucketGapRecognition = !_bucketGapRecognition),
               ),
-              onPressed: () => setState(() => _bucketGapRecognition = !_bucketGapRecognition),
             ),
           ],
         ),

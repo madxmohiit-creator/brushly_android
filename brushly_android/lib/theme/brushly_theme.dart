@@ -44,6 +44,26 @@ class BrushlyTheme {
         thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 9),
         overlayShape: const RoundSliderOverlayShape(overlayRadius: 18),
       ),
+      tooltipTheme: TooltipThemeData(
+        triggerMode: TooltipTriggerMode.longPress,
+        waitDuration: const Duration(milliseconds: 300),
+        showDuration: const Duration(seconds: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        margin: const EdgeInsets.symmetric(horizontal: 20),
+        decoration: BoxDecoration(
+          color: const Color(0xFF181C24),
+          borderRadius: BorderRadius.circular(14),
+          boxShadow: const [
+            BoxShadow(color: Colors.black38, blurRadius: 12, offset: Offset(0, 4)),
+          ],
+        ),
+        textStyle: const TextStyle(
+          color: Colors.white,
+          fontSize: 12.5,
+          height: 1.35,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
     );
   }
 
@@ -84,6 +104,27 @@ class BrushlyTheme {
         trackHeight: 4,
         thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 9),
         overlayShape: const RoundSliderOverlayShape(overlayRadius: 18),
+      ),
+      tooltipTheme: TooltipThemeData(
+        triggerMode: TooltipTriggerMode.longPress,
+        waitDuration: const Duration(milliseconds: 300),
+        showDuration: const Duration(seconds: 4),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        margin: const EdgeInsets.symmetric(horizontal: 20),
+        decoration: BoxDecoration(
+          color: const Color(0xFF283040),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.white24),
+          boxShadow: const [
+            BoxShadow(color: Colors.black54, blurRadius: 14, offset: Offset(0, 4)),
+          ],
+        ),
+        textStyle: const TextStyle(
+          color: Colors.white,
+          fontSize: 12.5,
+          height: 1.35,
+          fontWeight: FontWeight.w500,
+        ),
       ),
     );
   }

@@ -1,15 +1,19 @@
-import 'dart:collection';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:material_ui/material_ui.dart';
 
-/// Fast pixel operations for Brushly:
-/// 1. Scanline-style BFS flood fill (respecting tolerance, selection mask, and expand px)
-/// 2. Magic Wand contiguous edge selection with optional Gap Recognition
-/// 3. Authentic local area pixel blur stamp (blurs existing artwork beneath brush)
+/// High-precision pure-Dart raster engine for Brushly:
+/// 1. Perceptual Redmean + chroma-weighted color distance
+/// 2. 3x3 Sobel smart edge detection barrier (stops at light/pastel/gray lines!)
+/// 3. True morphological closing (dilate + erode) for Gap Recognition with ZERO white halo
+/// 4. Smart anti-aliased fringe bleed (fills right under border edge with no gap)
+/// 5. Fast typed-array BFS flood fill (no boxed Queue overhead)
 class RasterOps {
-  static int _colorDistSq(
+  /// Perceptual color distance combining Redmean weighted RGB, alpha diff,
+  /// and a mild chroma penalty so pastel/light-colored outlines (like sky blue
+  /// on white paper) are sharply separated from the background even at high tolerance.
+  static double _perceptualDist(
     int r1,
     int g1,
     int b1,
@@ -19,15 +23,136 @@ class RasterOps {
     int b2,
     int a2,
   ) {
+    final rMean = (r1 + r2) * 0.5;
     final dr = r1 - r2;
     final dg = g1 - g2;
     final db = b1 - b2;
     final da = a1 - a2;
-    return dr * dr + dg * dg + db * db + da * da;
+    final wR = 2.0 + rMean / 256.0;
+    final wG = 4.0;
+    final wB = 2.0 + (255.0 - rMean) / 256.0;
+    final rgbDist = math.sqrt((wR * dr * dr + wG * dg * dg + wB * db * db) / 9.0);
+
+    // Extra chroma separation so low-contrast colored strokes (e.g., light blue on white)
+    // trigger a firm boundary even when user raises tolerance slider.
+    final max1 = math.max(r1, math.max(g1, b1));
+    final min1 = math.min(r1, math.min(g1, b1));
+    final max2 = math.max(r2, math.max(g2, b2));
+    final min2 = math.min(r2, math.min(g2, b2));
+    final chromaDiff = ((max1 - min1) - (max2 - min2)).abs().toDouble();
+
+    return rgbDist + chromaDiff * 0.68 + da.abs() * 0.85;
   }
 
-  /// Computes a contiguous binary mask (1 = matched, 0 = outside) starting from (startX, startY).
-  /// Uses composite RGBA pixels so lineart drawn on any visible layer acts as a boundary.
+  /// Computes a 3x3 Sobel multi-channel edge gradient map (0..255).
+  static Uint8List _computeSobelEdges(Uint8List rgba, int w, int h) {
+    final edges = Uint8List(w * h);
+    for (var y = 1; y < h - 1; y++) {
+      final row = y * w;
+      for (var x = 1; x < w - 1; x++) {
+        var maxGrad = 0.0;
+        for (var ch = 0; ch < 4; ch++) {
+          final tl = rgba[((y - 1) * w + (x - 1)) * 4 + ch];
+          final tc = rgba[((y - 1) * w + x) * 4 + ch];
+          final tr = rgba[((y - 1) * w + (x + 1)) * 4 + ch];
+          final ml = rgba[(row + (x - 1)) * 4 + ch];
+          final mr = rgba[(row + (x + 1)) * 4 + ch];
+          final bl = rgba[((y + 1) * w + (x - 1)) * 4 + ch];
+          final bc = rgba[((y + 1) * w + x) * 4 + ch];
+          final br = rgba[((y + 1) * w + (x + 1)) * 4 + ch];
+
+          final gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+          final gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+          final mag = (gx.abs() + gy.abs()) * 0.25;
+          if (mag > maxGrad) maxGrad = mag;
+        }
+        edges[row + x] = maxGrad.clamp(0.0, 255.0).round();
+      }
+    }
+    return edges;
+  }
+
+  /// Binary dilation using separable-style square radius (fast & crisp).
+  static Uint8List _dilate(Uint8List src, int w, int h, int radius) {
+    if (radius <= 0) return Uint8List.fromList(src);
+    final tmp = Uint8List(w * h);
+    final dst = Uint8List(w * h);
+    // Horizontal pass
+    for (var y = 0; y < h; y++) {
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        if (src[row + x] == 1) {
+          final x0 = math.max(0, x - radius);
+          final x1 = math.min(w - 1, x + radius);
+          for (var nx = x0; nx <= x1; nx++) {
+            tmp[row + nx] = 1;
+          }
+        }
+      }
+    }
+    // Vertical pass
+    for (var y = 0; y < h; y++) {
+      final y0 = math.max(0, y - radius);
+      final y1 = math.min(h - 1, y + radius);
+      for (var x = 0; x < w; x++) {
+        var hit = 0;
+        for (var ny = y0; ny <= y1; ny++) {
+          if (tmp[ny * w + x] == 1) {
+            hit = 1;
+            break;
+          }
+        }
+        dst[y * w + x] = hit;
+      }
+    }
+    return dst;
+  }
+
+  /// Binary erosion (inverse of dilation) to return solid borders back to their exact edge.
+  static Uint8List _erode(Uint8List src, int w, int h, int radius) {
+    if (radius <= 0) return Uint8List.fromList(src);
+    final tmp = Uint8List(w * h);
+    final dst = Uint8List(w * h);
+    // Horizontal pass
+    for (var y = 0; y < h; y++) {
+      final row = y * w;
+      for (var x = 0; x < w; x++) {
+        final x0 = math.max(0, x - radius);
+        final x1 = math.min(w - 1, x + radius);
+        var allOn = 1;
+        for (var nx = x0; nx <= x1; nx++) {
+          if (src[row + nx] == 0) {
+            allOn = 0;
+            break;
+          }
+        }
+        tmp[row + x] = allOn;
+      }
+    }
+    // Vertical pass
+    for (var y = 0; y < h; y++) {
+      final y0 = math.max(0, y - radius);
+      final y1 = math.min(h - 1, y + radius);
+      for (var x = 0; x < w; x++) {
+        var allOn = 1;
+        for (var ny = y0; ny <= y1; ny++) {
+          if (tmp[ny * w + x] == 0) {
+            allOn = 0;
+            break;
+          }
+        }
+        dst[y * w + x] = allOn;
+      }
+    }
+    return dst;
+  }
+
+  /// Computes a smart contiguous binary mask (1 = matched, 0 = outside) starting from (startX, startY).
+  /// - Uses perceptual color distance + 3x3 Sobel smart edge detection so pastel/light
+  ///   outlines (like light blue inside red) cleanly stop the fill even at high tolerance.
+  /// - Uses true morphological closing (dilate + erode) for Gap Recognition so narrow gaps
+  ///   close WITHOUT creating an ugly white halo around solid borders.
+  /// - Optionally bleeds into the anti-aliased fringe ([fringeBleed]) right up to the border.
   static Uint8List computeFloodMask({
     required Uint8List rgba,
     required int width,
@@ -37,106 +162,109 @@ class RasterOps {
     required int tolerance, // 0..100
     int expandPx = 0,
     bool gapRecognition = false,
+    bool smartEdge = true,
+    int fringeBleed = 0,
   }) {
-    final mask = Uint8List(width * height);
+    final total = width * height;
+    final mask = Uint8List(total);
     if (width <= 0 || height <= 0) return mask;
+
     final sx = startX.clamp(0, width - 1).toInt();
     final sy = startY.clamp(0, height - 1).toInt();
-
     final baseIdx = (sy * width + sx) * 4;
     final tr = rgba[baseIdx];
     final tg = rgba[baseIdx + 1];
     final tb = rgba[baseIdx + 2];
     final ta = rgba[baseIdx + 3];
 
-    // Map tolerance 0..100 to squared RGBA Euclidean distance (max 4 * 255^2 = 260100)
-    final maxDist = (tolerance.clamp(0, 100).toDouble() / 100.0) * 260.0;
-    final maxDistSq = maxDist * maxDist;
+    // Smooth nonlinear tolerance curve so Tol 0..100 stays precise and refuses
+    // to blow straight through light/pastel outlines even around Tol 80-90.
+    final normTol = tolerance.clamp(0, 100).toDouble() / 100.0;
+    final maxDist = math.pow(normTol, 1.32).toDouble() * 145.0 + 6.0;
 
-    // Optional barrier mask for Gap Recognition (dilates dark/opaque strokes by 2px so tiny line gaps close)
-    Uint8List? barriers;
-    if (gapRecognition) {
-      barriers = Uint8List(width * height);
-      for (var y = 0; y < height; y++) {
-        for (var x = 0; x < width; x++) {
-          final i = (y * width + x) * 4;
-          final dSq = _colorDistSq(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], tr, tg, tb, ta);
-          if (dSq > maxDistSq) {
-            for (var dy = -2; dy <= 2; dy++) {
-              final ny = y + dy;
-              if (ny < 0 || ny >= height) continue;
-              for (var dx = -2; dx <= 2; dx++) {
-                final nx = x + dx;
-                if (nx < 0 || nx >= width) continue;
-                barriers[ny * width + nx] = 1;
-              }
-            }
-          }
-        }
-      }
-      // Always allow the tapped starting pixel itself
-      barriers[sy * width + sx] = 0;
+    // Step 1: Build raw barrier map from perceptual color distance + Sobel edges.
+    final barriers = Uint8List(total);
+    Uint8List? sobel;
+    final edgeThreshold = (52.0 - normTol * 28.0).clamp(18.0, 56.0).toDouble();
+    if (smartEdge) {
+      sobel = _computeSobelEdges(rgba, width, height);
     }
 
-    final queue = Queue<int>();
-    final startPos = sy * width + sx;
-    mask[startPos] = 1;
-    queue.add(startPos);
+    for (var pos = 0; pos < total; pos++) {
+      final i = pos * 4;
+      final dist = _perceptualDist(
+        rgba[i],
+        rgba[i + 1],
+        rgba[i + 2],
+        rgba[i + 3],
+        tr,
+        tg,
+        tb,
+        ta,
+      );
+      if (dist > maxDist || (sobel != null && sobel[pos] >= edgeThreshold)) {
+        barriers[pos] = 1;
+      }
+    }
 
-    while (queue.isNotEmpty) {
-      final pos = queue.removeFirst();
+    // Step 2: True Morphological Closing (dilate -> erode) ONLY bridges narrow gaps
+    // while pulling solid walls RIGHT back to their original border edge (NO halo!).
+    final effectiveBarriers = gapRecognition
+        ? _erode(_dilate(barriers, width, height, 2), width, height, 2)
+        : barriers;
+
+    // Always allow starting pixel itself to seed the fill cleanly.
+    final startPos = sy * width + sx;
+    effectiveBarriers[startPos] = 0;
+
+    // Step 3: Fast typed-array BFS flood fill (4-connected).
+    final queue = Int32List(total);
+    var qHead = 0;
+    var qTail = 0;
+    mask[startPos] = 1;
+    queue[qTail++] = startPos;
+
+    while (qHead < qTail) {
+      final pos = queue[qHead++];
       final x = pos % width;
       final y = pos ~/ width;
 
-      // Left
       if (x > 0) {
         final np = pos - 1;
-        if (mask[np] == 0 && (barriers == null || barriers[np] == 0)) {
-          final i = np * 4;
-          if (_colorDistSq(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], tr, tg, tb, ta) <= maxDistSq) {
-            mask[np] = 1;
-            queue.add(np);
-          }
+        if (mask[np] == 0 && effectiveBarriers[np] == 0) {
+          mask[np] = 1;
+          queue[qTail++] = np;
         }
       }
-      // Right
       if (x + 1 < width) {
         final np = pos + 1;
-        if (mask[np] == 0 && (barriers == null || barriers[np] == 0)) {
-          final i = np * 4;
-          if (_colorDistSq(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], tr, tg, tb, ta) <= maxDistSq) {
-            mask[np] = 1;
-            queue.add(np);
-          }
+        if (mask[np] == 0 && effectiveBarriers[np] == 0) {
+          mask[np] = 1;
+          queue[qTail++] = np;
         }
       }
-      // Up
       if (y > 0) {
         final np = pos - width;
-        if (mask[np] == 0 && (barriers == null || barriers[np] == 0)) {
-          final i = np * 4;
-          if (_colorDistSq(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], tr, tg, tb, ta) <= maxDistSq) {
-            mask[np] = 1;
-            queue.add(np);
-          }
+        if (mask[np] == 0 && effectiveBarriers[np] == 0) {
+          mask[np] = 1;
+          queue[qTail++] = np;
         }
       }
-      // Down
       if (y + 1 < height) {
         final np = pos + width;
-        if (mask[np] == 0 && (barriers == null || barriers[np] == 0)) {
-          final i = np * 4;
-          if (_colorDistSq(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3], tr, tg, tb, ta) <= maxDistSq) {
-            mask[np] = 1;
-            queue.add(np);
-          }
+        if (mask[np] == 0 && effectiveBarriers[np] == 0) {
+          mask[np] = 1;
+          queue[qTail++] = np;
         }
       }
     }
 
-    if (expandPx > 0) {
+    // Step 4: Smart edge bleed fills right into anti-aliased border fringes so
+    // ZERO white seam shows between the outline and the bucket fill.
+    final totalExpand = (expandPx.clamp(0, 6).toInt()) + (fringeBleed.clamp(0, 4).toInt());
+    if (totalExpand > 0) {
       var expanded = Uint8List.fromList(mask);
-      for (var pass = 0; pass < expandPx.clamp(1, 6).toInt(); pass++) {
+      for (var pass = 0; pass < totalExpand; pass++) {
         final next = Uint8List.fromList(expanded);
         for (var y = 0; y < height; y++) {
           final row = y * width;
@@ -158,8 +286,7 @@ class RasterOps {
     return mask;
   }
 
-  /// Extracts crisp outer boundary edge segments of a binary mask as a [Path]
-  /// (at scaled step so large canvases stay silky fast for marching ants).
+  /// Extracts crisp outer boundary edge segments of a binary mask as a [Path].
   static Path maskToBoundaryPath({
     required Uint8List mask,
     required int maskWidth,
@@ -168,7 +295,6 @@ class RasterOps {
     required double scaleY,
   }) {
     final path = Path();
-    // Horizontal edges
     for (var y = 0; y < maskHeight; y++) {
       var x = 0;
       while (x < maskWidth) {
@@ -206,7 +332,6 @@ class RasterOps {
       }
     }
 
-    // Vertical edges
     for (var x = 0; x < maskWidth; x++) {
       var y = 0;
       while (y < maskHeight) {
@@ -246,8 +371,7 @@ class RasterOps {
     return path;
   }
 
-  /// Converts a binary mask into a solid clipping [Path] using horizontal scanline runs
-  /// (super fast and accurate for filling inside boxes, circles, and lineart!).
+  /// Converts a binary mask into a solid [Path] using horizontal scanline runs.
   static Path maskToFillPath({
     required Uint8List mask,
     required int maskWidth,
@@ -281,11 +405,32 @@ class RasterOps {
     return path;
   }
 
-  /// Downscales a [ui.Image] to a bounded working size so flood fill & magic wand
-  /// complete in a few milliseconds even on 4K canvases.
+  /// Checks whether the pixel at normalized coordinate (nx, ny) on [image] is transparent,
+  /// so Paint Bucket can paint UNDER anti-aliased strokes (BlendMode.dstOver) for zero halo!
+  static Future<bool> isPixelTransparent(ui.Image image, double nx, double ny) async {
+    final rec = ui.PictureRecorder();
+    final c = ui.Canvas(rec, const Rect.fromLTWH(0, 0, 1, 1));
+    final sx = (nx.clamp(0.0, 1.0).toDouble() * (image.width - 1)).floorToDouble();
+    final sy = (ny.clamp(0.0, 1.0).toDouble() * (image.height - 1)).floorToDouble();
+    c.drawImageRect(
+      image,
+      Rect.fromLTWH(sx, sy, 1, 1),
+      const Rect.fromLTWH(0, 0, 1, 1),
+      Paint()..filterQuality = FilterQuality.none,
+    );
+    final pic = rec.endRecording();
+    final px = await pic.toImage(1, 1);
+    pic.dispose();
+    final data = await px.toByteData(format: ui.ImageByteFormat.rawRgba);
+    px.dispose();
+    if (data == null) return true;
+    return data.getUint8(3) < 230;
+  }
+
+  /// Downscales a [ui.Image] to a high-clarity bounded working size for crisp edge detection.
   static Future<({Uint8List rgba, int width, int height})> rasterizeForAnalysis(
     ui.Image image, {
-    int maxSide = 480,
+    int maxSide = 840,
   }) async {
     final origW = image.width;
     final origH = image.height;
