@@ -49,7 +49,7 @@ class LayerPanelSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final active = layers[activeIndex.clamp(0, layers.length - 1)];
+    final active = layers[activeIndex.clamp(0, layers.length - 1).toInt()];
 
     return DraggableScrollableSheet(
       expand: false,
@@ -222,7 +222,7 @@ class LayerPanelSheet extends StatelessWidget {
                   Text('${(active.opacity * 100).round()}%', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                   Expanded(
                     child: Slider(
-                      value: active.opacity.clamp(0, 1),
+                      value: active.opacity.clamp(0.0, 1.0).toDouble(),
                       onChanged: onOpacityChanged,
                     ),
                   ),

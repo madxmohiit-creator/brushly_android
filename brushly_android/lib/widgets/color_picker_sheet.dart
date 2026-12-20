@@ -41,7 +41,7 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
     super.dispose();
   }
 
-  Color get _current => _hsv.toColor().withValues(alpha: _alpha.clamp(0, 1));
+  Color get _current => _hsv.toColor().withValues(alpha: _alpha.clamp(0.0, 1.0).toDouble());
 
   void _syncHex() {
     final c = _current;
@@ -247,8 +247,8 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
         final angle = (math.atan2(dy, dx) * 180 / math.pi + 360) % 360;
         _hsv = _hsv.withHue(angle);
       } else {
-        final sx = ((dx + 58) / 116).clamp(0.0, 1.0);
-        final vy = (1.0 - (dy + 58) / 116).clamp(0.0, 1.0);
+        final sx = ((dx + 58) / 116).clamp(0.0, 1.0).toDouble();
+        final vy = (1.0 - (dy + 58) / 116).clamp(0.0, 1.0).toDouble();
         _hsv = _hsv.withSaturation(sx).withValue(vy);
       }
       _emit();
@@ -267,7 +267,7 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
         SizedBox(width: 22, child: Text(label, style: const TextStyle(fontWeight: FontWeight.w700))),
         Expanded(
           child: Slider(
-            value: value.clamp(0, max),
+            value: value.clamp(0.0, max).toDouble(),
             min: 0,
             max: max,
             activeColor: active,

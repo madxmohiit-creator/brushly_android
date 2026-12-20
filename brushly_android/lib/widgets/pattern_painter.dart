@@ -25,7 +25,7 @@ class MaterialPatternPainter extends CustomPainter {
       ..color = Color(pattern.colorA)
       ..style = PaintingStyle.fill;
 
-    final step = tileSize.clamp(12, 120);
+    final step = tileSize.clamp(12.0, 120.0).toDouble();
 
     switch (pattern.kind) {
       case 'wave':

@@ -44,8 +44,8 @@ class _NewCanvasSheetState extends State<NewCanvasSheet> {
     final dpi = _dpiByPreset[preset.id] ?? preset.dpi;
     final scale = dpi / preset.dpi;
     return (
-      w: (preset.width * scale).round().clamp(64, 4096),
-      h: (preset.height * scale).round().clamp(64, 4096),
+      w: (preset.width * scale).round().clamp(64, 4096).toInt(),
+      h: (preset.height * scale).round().clamp(64, 4096).toInt(),
       dpi: dpi,
     );
   }
@@ -168,8 +168,8 @@ class _NewCanvasSheetState extends State<NewCanvasSheet> {
                                   title: _titleCtrl.text.trim().isEmpty
                                       ? 'Untitled Artwork'
                                       : _titleCtrl.text.trim(),
-                                  width: _customW.clamp(64, 4096),
-                                  height: _customH.clamp(64, 4096),
+                                  width: _customW.clamp(64, 4096).toInt(),
+                                  height: _customH.clamp(64, 4096).toInt(),
                                   dpi: 150,
                                 );
                               },
@@ -218,8 +218,8 @@ class _NewCanvasSheetState extends State<NewCanvasSheet> {
                                           title: _titleCtrl.text.trim().isEmpty
                                               ? 'Untitled Artwork'
                                               : _titleCtrl.text.trim(),
-                                          width: _customW.clamp(64, 4096),
-                                          height: _customH.clamp(64, 4096),
+                                          width: _customW.clamp(64, 4096).toInt(),
+                                          height: _customH.clamp(64, 4096).toInt(),
                                           dpi: 150,
                                         );
                                       },

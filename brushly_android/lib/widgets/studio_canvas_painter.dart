@@ -57,7 +57,7 @@ class StudioCanvasPainter extends CustomPainter {
       if (!layer.visible || layer.image == null) continue;
 
       final paint = Paint()
-        ..color = Colors.white.withValues(alpha: layer.opacity.clamp(0, 1))
+        ..color = Colors.white.withValues(alpha: layer.opacity.clamp(0.0, 1.0).toDouble())
         ..blendMode = resolveBlendMode(layer.blendModeId)
         ..filterQuality = zoomDisplay == ZoomDisplayMode.pixelated
             ? FilterQuality.none
@@ -134,7 +134,7 @@ class StudioCanvasPainter extends CustomPainter {
   }
 
   void _drawGrid(Canvas canvas, Rect rect) {
-    final step = grid.spacing.clamp(12, 256);
+    final step = grid.spacing.clamp(12.0, 256.0).toDouble();
     final mainPaint = Paint()
       ..color = Color(grid.colorValue).withValues(alpha: grid.opacity)
       ..strokeWidth = 1.2;
@@ -255,7 +255,7 @@ class StudioCanvasPainter extends CustomPainter {
         canvas.drawLine(Offset(cx, 0), Offset(cx, rect.height), p);
         canvas.drawLine(Offset(0, cy), Offset(rect.width, cy), p);
       case SymmetryMode.kaleidoscope:
-        final n = radialDivisions.clamp(3, 16);
+        final n = radialDivisions.clamp(3, 16).toInt();
         final r = rect.longestSide;
         for (var i = 0; i < n; i++) {
           final a = (2 * math.pi * i) / n;

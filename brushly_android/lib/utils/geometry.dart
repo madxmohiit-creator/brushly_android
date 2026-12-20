@@ -15,7 +15,7 @@ class GeometryUtils {
   /// Post-stroke smoothing pass using Chaikin subdivision.
   static List<Offset> smoothStrokeAfter(List<Offset> points, int strength) {
     if (points.length < 3 || strength <= 0) return points;
-    final iterations = (strength / 30).ceil().clamp(1, 3);
+    final iterations = (strength / 30).ceil().clamp(1, 3).toInt();
     var current = List<Offset>.from(points);
     for (var it = 0; it < iterations; it++) {
       final next = <Offset>[current.first];
@@ -48,9 +48,9 @@ class GeometryUtils {
 
     var factor = 1.0;
     if (startFrac > 0.001 && u < startFrac) {
-      factor = (u / startFrac).clamp(0.08, 1.0);
+      factor = (u / startFrac).clamp(0.08, 1.0).toDouble();
     } else if (endFrac > 0.001 && u > 1.0 - endFrac) {
-      factor = ((1.0 - u) / endFrac).clamp(0.08, 1.0);
+      factor = ((1.0 - u) / endFrac).clamp(0.08, 1.0).toDouble();
     }
     if (settings.fadeShape == FadeShape.rounded) {
       return math.sqrt(factor);
@@ -121,7 +121,7 @@ class GeometryUtils {
           Offset(canvasSize.width - pt.dx, canvasSize.height - pt.dy),
         ];
       case SymmetryMode.kaleidoscope:
-        final n = radialDivisions.clamp(3, 16);
+        final n = radialDivisions.clamp(3, 16).toInt();
         final dx = pt.dx - cx;
         final dy = pt.dy - cy;
         final r = math.sqrt(dx * dx + dy * dy);

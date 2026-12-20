@@ -230,7 +230,7 @@ class _BrushLibrarySheetState extends State<BrushLibrarySheet> {
       children: [
         SizedBox(width: 76, child: Text(label, style: const TextStyle(fontWeight: FontWeight.w600))),
         Expanded(
-          child: Slider(value: value.clamp(min, max), min: min, max: max, onChanged: onChanged),
+          child: Slider(value: value.clamp(min, max).toDouble(), min: min, max: max, onChanged: onChanged),
         ),
         SizedBox(width: 42, child: Text('${(value * 100).round()}%', textAlign: TextAlign.end)),
       ],
@@ -246,10 +246,10 @@ class _BrushStrokePreviewPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final p = Paint()
-      ..color = color.withValues(alpha: brush.opacity.clamp(0.25, 1.0))
+      ..color = color.withValues(alpha: brush.opacity.clamp(0.25, 1.0).toDouble())
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
-      ..strokeWidth = (brush.size * 0.28).clamp(2.0, 12.0);
+      ..strokeWidth = (brush.size * 0.28).clamp(2.0, 12.0).toDouble();
     if (brush.hardness < 0.5) {
       p.maskFilter = MaskFilter.blur(BlurStyle.normal, (1 - brush.hardness) * 4);
     }

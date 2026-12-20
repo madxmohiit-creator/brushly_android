@@ -149,7 +149,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     });
   }
 
-  StudioLayer get _activeLayer => _layers[_activeLayerIdx.clamp(0, _layers.length - 1)];
+  StudioLayer get _activeLayer => _layers[_activeLayerIdx.clamp(0, _layers.length - 1).toInt()];
 
   void _pushUndo() {
     _undoStack.add(_layers.map((l) => l.copyMeta()).toList());
@@ -162,7 +162,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     _redoStack.add(_layers.map((l) => l.copyMeta()).toList());
     setState(() {
       _layers = _undoStack.removeLast();
-      _activeLayerIdx = _activeLayerIdx.clamp(0, _layers.length - 1);
+      _activeLayerIdx = _activeLayerIdx.clamp(0, _layers.length - 1).toInt();
     });
   }
 
@@ -171,7 +171,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     _undoStack.add(_layers.map((l) => l.copyMeta()).toList());
     setState(() {
       _layers = _redoStack.removeLast();
-      _activeLayerIdx = _activeLayerIdx.clamp(0, _layers.length - 1);
+      _activeLayerIdx = _activeLayerIdx.clamp(0, _layers.length - 1).toInt();
     });
   }
 
@@ -189,7 +189,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     for (final layer in _layers) {
       if (!layer.visible || layer.image == null) continue;
       final p = Paint()
-        ..color = Colors.white.withValues(alpha: layer.opacity.clamp(0, 1))
+        ..color = Colors.white.withValues(alpha: layer.opacity.clamp(0.0, 1.0).toDouble())
         ..blendMode = resolveBlendMode(layer.blendModeId);
       c.save();
       c.translate(w / 2 + layer.offsetX, h / 2 + layer.offsetY);
@@ -294,7 +294,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     final p = Paint()
       ..color = isEraser
           ? Colors.transparent
-          : _brushColor.withValues(alpha: (_brushOpacity * _activeBrush.opacity).clamp(0.05, 1.0))
+          : _brushColor.withValues(alpha: (_brushOpacity * _activeBrush.opacity).clamp(0.05, 1.0).toDouble())
       ..style = PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
@@ -490,8 +490,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     final data = await flat.toByteData(format: ui.ImageByteFormat.rawRgba);
     flat.dispose();
     if (data == null) return;
-    final x = pt.dx.round().clamp(0, _canvasSize.width.round() - 1);
-    final y = pt.dy.round().clamp(0, _canvasSize.height.round() - 1);
+    final x = pt.dx.round().clamp(0, _canvasSize.width.round() - 1).toInt();
+    final y = pt.dy.round().clamp(0, _canvasSize.height.round() - 1).toInt();
     final idx = (y * _canvasSize.width.round() + x) * 4;
     final r = data.getUint8(idx);
     final g = data.getUint8(idx + 1);
@@ -896,11 +896,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                         iconSize: 18,
                                         visualDensity: VisualDensity.compact,
                                         icon: const Icon(Icons.remove_circle_outline),
-                                        onPressed: () => setState(() => _brushSize = (_brushSize - 2).clamp(1, 200)),
+                                        onPressed: () => setState(() => _brushSize = (_brushSize - 2).clamp(1.0, 200.0).toDouble()),
                                       ),
                                       Expanded(
                                         child: Slider(
-                                          value: _brushSize.clamp(1, 200),
+                                          value: _brushSize.clamp(1.0, 200.0).toDouble(),
                                           min: 1,
                                           max: 200,
                                           onChanged: (v) => setState(() => _brushSize = v),
@@ -910,7 +910,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                         iconSize: 18,
                                         visualDensity: VisualDensity.compact,
                                         icon: const Icon(Icons.add_circle_outline),
-                                        onPressed: () => setState(() => _brushSize = (_brushSize + 2).clamp(1, 200)),
+                                        onPressed: () => setState(() => _brushSize = (_brushSize + 2).clamp(1.0, 200.0).toDouble()),
                                       ),
                                     ],
                                   ),
@@ -927,11 +927,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                         iconSize: 18,
                                         visualDensity: VisualDensity.compact,
                                         icon: const Icon(Icons.remove_circle_outline),
-                                        onPressed: () => setState(() => _brushOpacity = (_brushOpacity - 0.05).clamp(0.05, 1)),
+                                        onPressed: () => setState(() => _brushOpacity = (_brushOpacity - 0.05).clamp(0.05, 1.0).toDouble()),
                                       ),
                                       Expanded(
                                         child: Slider(
-                                          value: _brushOpacity.clamp(0.05, 1),
+                                          value: _brushOpacity.clamp(0.05, 1.0).toDouble(),
                                           min: 0.05,
                                           max: 1,
                                           onChanged: (v) => setState(() => _brushOpacity = v),
@@ -941,7 +941,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                         iconSize: 18,
                                         visualDensity: VisualDensity.compact,
                                         icon: const Icon(Icons.add_circle_outline),
-                                        onPressed: () => setState(() => _brushOpacity = (_brushOpacity + 0.05).clamp(0.05, 1)),
+                                        onPressed: () => setState(() => _brushOpacity = (_brushOpacity + 0.05).clamp(0.05, 1.0).toDouble()),
                                       ),
                                     ],
                                   ),
@@ -1202,7 +1202,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
             _pushUndo();
             setState(() {
               _layers.removeAt(_activeLayerIdx);
-              _activeLayerIdx = _activeLayerIdx.clamp(0, _layers.length - 1);
+              _activeLayerIdx = _activeLayerIdx.clamp(0, _layers.length - 1).toInt();
             });
             setSheetState(() {});
           },
@@ -1231,7 +1231,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
             setState(() {
               _layers[_activeLayerIdx - 1] = lower.copyMeta()..image = merged;
               _layers.removeAt(_activeLayerIdx);
-              _activeLayerIdx = (_activeLayerIdx - 1).clamp(0, _layers.length - 1);
+              _activeLayerIdx = (_activeLayerIdx - 1).clamp(0, _layers.length - 1).toInt();
             });
             setSheetState(() {});
           },
@@ -1268,8 +1268,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
           onReorder: (oldIdx, newIdx) {
             setState(() {
               final item = _layers.removeAt(oldIdx);
-              _layers.insert(newIdx.clamp(0, _layers.length), item);
-              _activeLayerIdx = newIdx.clamp(0, _layers.length - 1);
+              _layers.insert(newIdx.clamp(0, _layers.length).toInt(), item);
+              _activeLayerIdx = newIdx.clamp(0, _layers.length - 1).toInt();
             });
             setSheetState(() {});
           },
