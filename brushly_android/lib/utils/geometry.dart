@@ -493,15 +493,48 @@ class GeometryUtils {
           ..addOval(rect.shift(Offset(rect.width * 0.28, -rect.height * 0.06)));
         return Path.combine(PathOperation.difference, outer, inner);
       case ShapeToolMode.cloud:
-        final rx = rect.width * 0.28;
-        final ry = rect.height * 0.34;
-        path.addOval(Rect.fromCenter(center: Offset(rect.left + rect.width * 0.28, rect.center.dy + rect.height * 0.1), width: rx * 1.9, height: ry * 1.7));
-        path.addOval(Rect.fromCenter(center: Offset(rect.center.dx, rect.center.dy - rect.height * 0.14), width: rx * 2.1, height: ry * 2.0));
-        path.addOval(Rect.fromCenter(center: Offset(rect.right - rect.width * 0.28, rect.center.dy + rect.height * 0.1), width: rx * 1.9, height: ry * 1.7));
-        path.addRRect(RRect.fromRectAndRadius(
-          Rect.fromLTRB(rect.left + rect.width * 0.14, rect.center.dy, rect.right - rect.width * 0.14, rect.bottom - rect.height * 0.12),
-          Radius.circular(math.max(4, rect.height * 0.14)),
-        ));
+        final w = rect.width;
+        final h = rect.height;
+        final base = Path()
+          ..addRRect(
+            RRect.fromRectAndRadius(
+              Rect.fromLTRB(
+                rect.left + w * 0.08,
+                rect.top + h * 0.52,
+                rect.right - w * 0.08,
+                rect.bottom - h * 0.04,
+              ),
+              Radius.circular(math.max(4.0, h * 0.24)),
+            ),
+          );
+        final puffs = <Rect>[
+          Rect.fromCenter(
+            center: Offset(rect.left + w * 0.23, rect.top + h * 0.62),
+            width: w * 0.40,
+            height: h * 0.54,
+          ),
+          Rect.fromCenter(
+            center: Offset(rect.left + w * 0.38, rect.top + h * 0.38),
+            width: w * 0.42,
+            height: h * 0.58,
+          ),
+          Rect.fromCenter(
+            center: Offset(rect.left + w * 0.58, rect.top + h * 0.31),
+            width: w * 0.46,
+            height: h * 0.60,
+          ),
+          Rect.fromCenter(
+            center: Offset(rect.left + w * 0.78, rect.top + h * 0.58),
+            width: w * 0.40,
+            height: h * 0.54,
+          ),
+        ];
+        var unified = base;
+        for (final r in puffs) {
+          final puff = Path()..addOval(r);
+          unified = Path.combine(PathOperation.union, unified, puff);
+        }
+        return unified;
       case ShapeToolMode.curve:
         final mid = Offset((start.dx + end.dx) / 2, math.min(start.dy, end.dy) - rect.height * 0.4 - 40);
         path.moveTo(start.dx, start.dy);

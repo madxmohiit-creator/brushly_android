@@ -117,6 +117,24 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   ui.Image? _blurSourceBlurred;
   bool _blurApplying = false;
 
+  // Real pixel-smearing Smudge engine state
+  Uint8List? _smudgeRgba;
+  ui.Image? _smudgeOrigImg;
+  int _smudgeW = 0;
+  int _smudgeH = 0;
+  Offset? _smudgePrevPt;
+  Float32List? _smudgeCarry;
+  int _smudgeCarryDim = 0;
+  bool _smudgeUpdating = false;
+  bool _smudgeDirty = false;
+
+  // Mirror view (horizontal flip check), recent colors, and landscape slider rail
+  bool _mirrorView = false;
+  bool _showLandscapeSliders = false;
+  final List<Color> _recentColors = [];
+  final ScrollController _topBarScrollCtrl = ScrollController();
+  final ScrollController _leftRailScrollCtrl = ScrollController();
+
   // Expressive dab brush seed (keeps live preview & commit identical!)
   int _strokeSeed = 1;
 
@@ -129,8 +147,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   double _transformStartAngle = 0.0;
   String? _transformDragMode; // 'move' | 'scale' | 'rotate'
 
-  // Two-finger double-tap fit-to-screen tracker (zero delay on single-tap dots!)
+  // Multi-finger gestures: 2-finger tap Undo, 2-finger double-tap Fit, 3-finger tap Redo
   int _lastTwoFingerTapMs = 0;
+  Timer? _twoFingerUndoTimer;
   bool _twoFingerMoved = false;
   final Map<int, Offset> _twoFingerStarts = {};
   int _twoFingerPeakCount = 0;
@@ -154,14 +173,12 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   bool get _dabBrushApplies =>
       !_shapeApplies &&
       !_isEraserMode &&
-      (_activeTool == StudioTool.brush || _activeTool == StudioTool.specialPen) &&
+      _activeTool == StudioTool.brush &&
       BrushEngine.shouldUseDabEngine(_activeBrush);
 
   bool get _shapeApplies =>
       _shapeMode != ShapeToolMode.off &&
-      (_activeTool == StudioTool.brush ||
-          _activeTool == StudioTool.eraser ||
-          _activeTool == StudioTool.specialPen);
+      (_activeTool == StudioTool.brush || _activeTool == StudioTool.eraser);
 
   bool get _isEraserMode => _activeTool == StudioTool.eraser;
 
@@ -178,9 +195,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   bool get _taperApplies =>
       !_shapeApplies &&
       (_stabilizer.forceFade || _stabilizer.speedAffectsWidth) &&
-      (_activeTool == StudioTool.brush ||
-          _activeTool == StudioTool.eraser ||
-          _activeTool == StudioTool.specialPen);
+      (_activeTool == StudioTool.brush || _activeTool == StudioTool.eraser);
 
   @override
   void initState() {
@@ -218,11 +233,24 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   @override
   void dispose() {
     _antsTimer?.cancel();
+    _twoFingerUndoTimer?.cancel();
     _blurSourceBlurred?.dispose();
+    _smudgeOrigImg = null;
+    _topBarScrollCtrl.dispose();
+    _leftRailScrollCtrl.dispose();
     _previewTick.dispose();
     _viewAnimCtrl.dispose();
     _viewCtrl.dispose();
     super.dispose();
+  }
+
+  void _recordRecentColor(Color c) {
+    final argb = c.withValues(alpha: 1.0).toARGB32();
+    _recentColors.removeWhere((rc) => rc.withValues(alpha: 1.0).toARGB32() == argb);
+    _recentColors.insert(0, Color(argb));
+    if (_recentColors.length > 8) {
+      _recentColors.removeLast();
+    }
   }
 
   Future<void> _initLayers() async {
@@ -423,23 +451,29 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   Paint _buildActivePaint() {
     final isEraser = _activeTool == StudioTool.eraser;
     final isBlur = _activeTool == StudioTool.blur;
+    final isSmudge = _activeTool == StudioTool.smudge;
     final p = Paint()
       ..isAntiAlias = _stabilizer.smoothEdges
       ..color = isEraser
           ? Colors.transparent
-          : isBlur
+          : isBlur || isSmudge
               ? Colors.white.withValues(alpha: 0.28)
               : _brushColor.withValues(
                   alpha: (_brushOpacity * _activeBrush.opacity).clamp(0.05, 1.0).toDouble(),
                 )
-      ..style = _taperApplies ? PaintingStyle.fill : PaintingStyle.stroke
+      ..style = !isSmudge && _taperApplies
+          ? PaintingStyle.fill
+          : PaintingStyle.stroke
       ..strokeCap = StrokeCap.round
       ..strokeJoin = StrokeJoin.round
       ..strokeWidth = _activeStrokeSize
       ..blendMode = isEraser ? ui.BlendMode.clear : ui.BlendMode.srcOver;
 
-    if (isBlur) {
-      p.strokeWidth = math.max(1.5, _activeStrokeSize * 0.14);
+    if (isBlur || isSmudge) {
+      p.strokeWidth = math.max(1.5, _activeStrokeSize * (isSmudge ? 0.08 : 0.14));
+      if (isSmudge) {
+        p.color = Colors.blueGrey.withValues(alpha: 0.24);
+      }
     } else if (_activeBrush.hardness < 0.65 && !isEraser) {
       p.maskFilter = MaskFilter.blur(
         BlurStyle.normal,
@@ -487,9 +521,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
             );
           }
         }
-      } else if ((tool == StudioTool.brush ||
-              tool == StudioTool.eraser ||
-              tool == StudioTool.specialPen) &&
+      } else if ((tool == StudioTool.brush || tool == StudioTool.eraser) &&
           _savedShapeBeforeLasso != null) {
         _shapeMode = _savedShapeBeforeLasso!;
         _savedShapeBeforeLasso = null;
@@ -617,9 +649,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       _finishEyedropper();
     } else if (!_disableTaps &&
         !_shapeApplies &&
-        (_activeTool == StudioTool.brush ||
-            _activeTool == StudioTool.eraser ||
-            _activeTool == StudioTool.specialPen)) {
+        (_activeTool == StudioTool.brush || _activeTool == StudioTool.eraser)) {
+      _recordRecentColor(_brushColor);
       await _stampTapDot(pt);
     }
   }
@@ -794,8 +825,30 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       await _applyBlurAlongStroke(_currentStroke);
       return;
     }
+    if (_activeTool == StudioTool.smudge) {
+      final ready = await _prepareSmudgeSnapshot(pt);
+      if (!ready) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Draw on this layer first to smudge.'),
+              duration: Duration(milliseconds: 1300),
+            ),
+          );
+        }
+        return;
+      }
+      _pushUndo();
+      _strokeStart = pt;
+      _smoothedPt = pt;
+      _currentStroke = [pt];
+      _previewPath = null;
+      _previewTick.value++;
+      return;
+    }
 
     _pushUndo();
+    if (!_isEraserMode) _recordRecentColor(_brushColor);
     _strokeSeed++;
     _strokeClock
       ..reset()
@@ -851,6 +904,13 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       _previewTick.value++;
       return;
     }
+    if (_activeTool == StudioTool.smudge) {
+      _smudgeStepTo(next);
+      _flushSmudgeImage(force: false);
+      _previewPath = null;
+      _previewTick.value++;
+      return;
+    }
 
     // Repaint ONLY the active stroke overlay (no full Scaffold rebuild!)
     _previewPath = _dabBrushApplies ? null : _buildPreviewPath();
@@ -894,6 +954,24 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       await _applyBlurAlongStroke(List<Offset>.from(_currentStroke));
       _blurSourceBlurred?.dispose();
       _blurSourceBlurred = null;
+      setState(() {
+        _previewPath = null;
+        _currentStroke = [];
+        _strokeStart = null;
+        _smoothedPt = null;
+      });
+      return;
+    }
+    if (_activeTool == StudioTool.smudge) {
+      await _flushSmudgeImage(force: true);
+      _smudgeRgba = null;
+      _smudgeOrigImg = null;
+      _smudgeCarry = null;
+      _smudgePrevPt = null;
+      _smudgeW = 0;
+      _smudgeH = 0;
+      _smudgeCarryDim = 0;
+      _smudgeDirty = false;
       setState(() {
         _previewPath = null;
         _currentStroke = [];
@@ -1321,6 +1399,276 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     }
   }
 
+  Future<bool> _prepareSmudgeSnapshot(Offset startCanvasPt) async {
+    final img = _activeLayer.image;
+    if (img == null) return false;
+    final raster = await RasterOps.rasterizeForAnalysis(img, maxSide: 1024);
+    if (!mounted) return false;
+    _smudgeRgba = Uint8List.fromList(raster.rgba);
+    _smudgeOrigImg = img;
+    _smudgeW = raster.width;
+    _smudgeH = raster.height;
+    _smudgePrevPt = startCanvasPt;
+    _smudgeDirty = false;
+
+    final sx = _smudgeW / _canvasSize.width;
+    final r = ((_activeStrokeSize * 0.5) * sx).clamp(2.0, 46.0).round().toInt();
+    final dim = r * 2 + 1;
+    _smudgeCarryDim = dim;
+    _smudgeCarry = Float32List(dim * dim * 4);
+    final cx = (startCanvasPt.dx * sx).round().clamp(0, _smudgeW - 1).toInt();
+    final cy = (startCanvasPt.dy * (_smudgeH / _canvasSize.height))
+        .round()
+        .clamp(0, _smudgeH - 1)
+        .toInt();
+
+    // Sample initial pigment underneath finger into premultiplied carry buffer
+    final rgba = _smudgeRgba!;
+    final carry = _smudgeCarry!;
+    for (var dy = -r; dy <= r; dy++) {
+      final py = (cy + dy).clamp(0, _smudgeH - 1).toInt();
+      for (var dx = -r; dx <= r; dx++) {
+        final px = (cx + dx).clamp(0, _smudgeW - 1).toInt();
+        final sIdx = (py * _smudgeW + px) * 4;
+        final cIdx = ((dy + r) * dim + (dx + r)) * 4;
+        final a = rgba[sIdx + 3] / 255.0;
+        carry[cIdx] = rgba[sIdx] * a;
+        carry[cIdx + 1] = rgba[sIdx + 1] * a;
+        carry[cIdx + 2] = rgba[sIdx + 2] * a;
+        carry[cIdx + 3] = rgba[sIdx + 3].toDouble();
+      }
+    }
+    return true;
+  }
+
+  void _smudgeStepTo(Offset nextCanvasPt) {
+    final rgba = _smudgeRgba;
+    final carry = _smudgeCarry;
+    final prev = _smudgePrevPt;
+    if (rgba == null || carry == null || prev == null || _smudgeW <= 0 || _smudgeH <= 0) {
+      return;
+    }
+    final sx = _smudgeW / _canvasSize.width;
+    final sy = _smudgeH / _canvasSize.height;
+    final dim = _smudgeCarryDim;
+    final r = (dim - 1) ~/ 2;
+    if (r <= 0) return;
+
+    final p0 = Offset(prev.dx * sx, prev.dy * sy);
+    final p1 = Offset(nextCanvasPt.dx * sx, nextCanvasPt.dy * sy);
+    final dist = (p1 - p0).distance;
+    final stepSize = math.max(1.4, r * 0.28);
+    final steps = math.max(1, (dist / stepSize).ceil());
+    final strength = _brushOpacity.clamp(0.18, 0.90).toDouble();
+    final alphaLock = _activeLayer.alphaLock;
+    final rSq = r * r;
+
+    for (var s = 1; s <= steps; s++) {
+      final t = s / steps;
+      final cx = (p0.dx + (p1.dx - p0.dx) * t).round();
+      final cy = (p0.dy + (p1.dy - p0.dy) * t).round();
+
+      for (var dy = -r; dy <= r; dy++) {
+        final py = cy + dy;
+        if (py < 0 || py >= _smudgeH) continue;
+        final dySq = dy * dy;
+        for (var dx = -r; dx <= r; dx++) {
+          final dSq = dx * dx + dySq;
+          if (dSq > rSq) continue;
+          final px = cx + dx;
+          if (px < 0 || px >= _smudgeW) continue;
+
+          final falloff = 1.0 - (math.sqrt(dSq) / r);
+          final w = falloff * falloff * strength;
+          if (w <= 0.004) continue;
+
+          final dIdx = (py * _smudgeW + px) * 4;
+          final cIdx = ((dy + r) * dim + (dx + r)) * 4;
+
+          final dstA = rgba[dIdx + 3].toDouble();
+          if (alphaLock && dstA <= 0.0) continue;
+
+          final dstAF = dstA / 255.0;
+          final dstPR = rgba[dIdx] * dstAF;
+          final dstPG = rgba[dIdx + 1] * dstAF;
+          final dstPB = rgba[dIdx + 2] * dstAF;
+
+          final carPR = carry[cIdx];
+          final carPG = carry[cIdx + 1];
+          final carPB = carry[cIdx + 2];
+          final carA = carry[cIdx + 3];
+
+          // Deposit carried pigment smoothly onto the canvas
+          final outA = dstA * (1.0 - w) + carA * w;
+          final outPR = dstPR * (1.0 - w) + carPR * w;
+          final outPG = dstPG * (1.0 - w) + carPG * w;
+          final outPB = dstPB * (1.0 - w) + carPB * w;
+
+          if (outA > 0.5) {
+            final invAF = 255.0 / outA;
+            rgba[dIdx] = (outPR * invAF).round().clamp(0, 255).toInt();
+            rgba[dIdx + 1] = (outPG * invAF).round().clamp(0, 255).toInt();
+            rgba[dIdx + 2] = (outPB * invAF).round().clamp(0, 255).toInt();
+            rgba[dIdx + 3] = outA.round().clamp(0, 255).toInt();
+          } else {
+            rgba[dIdx] = 0;
+            rgba[dIdx + 1] = 0;
+            rgba[dIdx + 2] = 0;
+            rgba[dIdx + 3] = 0;
+          }
+
+          // Reload brush carry slightly from destination so color smears continuously
+          final pickup = 0.28 * falloff;
+          carry[cIdx] = carPR * (1.0 - pickup) + outPR * pickup;
+          carry[cIdx + 1] = carPG * (1.0 - pickup) + outPG * pickup;
+          carry[cIdx + 2] = carPB * (1.0 - pickup) + outPB * pickup;
+          carry[cIdx + 3] = carA * (1.0 - pickup) + outA * pickup;
+        }
+      }
+    }
+    _smudgePrevPt = nextCanvasPt;
+    _smudgeDirty = true;
+  }
+
+  Future<void> _flushSmudgeImage({required bool force}) async {
+    if (!_smudgeDirty || _smudgeRgba == null || _smudgeW <= 0 || _smudgeH <= 0) return;
+    if (_smudgeUpdating && !force) return;
+    while (_smudgeUpdating && force) {
+      await Future<void>.delayed(const Duration(milliseconds: 8));
+    }
+    if (!_smudgeDirty || _smudgeRgba == null) return;
+    _smudgeUpdating = true;
+    _smudgeDirty = false;
+    try {
+      final decoded = await RasterOps.decodeRgbaToImage(
+        Uint8List.fromList(_smudgeRgba!),
+        _smudgeW,
+        _smudgeH,
+      );
+      if (!mounted) {
+        decoded.dispose();
+        return;
+      }
+      final w = _canvasSize.width.round();
+      final h = _canvasSize.height.round();
+      final rec = ui.PictureRecorder();
+      final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+      final src = Rect.fromLTWH(0, 0, decoded.width.toDouble(), decoded.height.toDouble());
+      final dst = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
+      if (_selectionClipPath != null && _smudgeOrigImg != null) {
+        c.drawImage(_smudgeOrigImg!, Offset.zero, Paint());
+        c.save();
+        c.clipPath(_selectionClipPath!);
+        c.drawImageRect(decoded, src, dst, Paint()..filterQuality = FilterQuality.medium);
+        c.restore();
+      } else {
+        c.drawImageRect(decoded, src, dst, Paint()..filterQuality = FilterQuality.medium);
+      }
+      decoded.dispose();
+      final pic = rec.endRecording();
+      final updated = await pic.toImage(w, h);
+      pic.dispose();
+      if (!mounted) {
+        updated.dispose();
+        return;
+      }
+      setState(() {
+        _layers[_activeLayerIdx] = _activeLayer.copyMeta()..image = updated;
+      });
+    } finally {
+      _smudgeUpdating = false;
+    }
+  }
+
+  void _invertActiveSelection() {
+    if (_selectionMask != null && _selMaskW > 0 && _selMaskH > 0) {
+      final inv = Uint8List(_selectionMask!.length);
+      for (var i = 0; i < inv.length; i++) {
+        inv[i] = _selectionMask![i] == 1 ? 0 : 1;
+      }
+      final sx = _canvasSize.width / _selMaskW;
+      final sy = _canvasSize.height / _selMaskH;
+      setState(() {
+        _selectionMask = inv;
+        _selectionDisplayPath = RasterOps.maskToBoundaryPath(
+          mask: inv,
+          maskWidth: _selMaskW,
+          maskHeight: _selMaskH,
+          scaleX: sx,
+          scaleY: sy,
+        );
+        _selectionClipPath = RasterOps.maskToFillPath(
+          mask: inv,
+          maskWidth: _selMaskW,
+          maskHeight: _selMaskH,
+          scaleX: sx,
+          scaleY: sy,
+        );
+      });
+    } else if (_selectionClipPath != null) {
+      final full = Path()..addRect(Offset.zero & _canvasSize);
+      try {
+        final invPath = Path.combine(PathOperation.difference, full, _selectionClipPath!);
+        setState(() {
+          _selectionDisplayPath = invPath;
+          _selectionClipPath = invPath;
+        });
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _fillActiveSelection() async {
+    final clip = _selectionClipPath;
+    if (clip == null) return;
+    _pushUndo();
+    _recordRecentColor(_brushColor);
+    final w = _canvasSize.width.round();
+    final h = _canvasSize.height.round();
+    final rec = ui.PictureRecorder();
+    final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+    if (_activeLayer.image != null) {
+      c.drawImage(_activeLayer.image!, Offset.zero, Paint());
+    }
+    c.save();
+    c.clipPath(clip);
+    c.drawRect(
+      Offset.zero & _canvasSize,
+      Paint()
+        ..color = _brushColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble())
+        ..blendMode = _activeLayer.alphaLock ? ui.BlendMode.srcATop : ui.BlendMode.srcOver,
+    );
+    c.restore();
+    final pic = rec.endRecording();
+    final out = await pic.toImage(w, h);
+    pic.dispose();
+    if (!mounted) return;
+    setState(() {
+      _layers[_activeLayerIdx] = _activeLayer.copyMeta()..image = out;
+    });
+  }
+
+  Future<void> _clearInsideSelection() async {
+    final clip = _selectionClipPath;
+    if (clip == null || _activeLayer.image == null) return;
+    _pushUndo();
+    final w = _canvasSize.width.round();
+    final h = _canvasSize.height.round();
+    final rec = ui.PictureRecorder();
+    final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+    c.drawImage(_activeLayer.image!, Offset.zero, Paint());
+    c.save();
+    c.clipPath(clip);
+    c.drawRect(Offset.zero & _canvasSize, Paint()..blendMode = ui.BlendMode.clear);
+    c.restore();
+    final pic = rec.endRecording();
+    final out = await pic.toImage(w, h);
+    pic.dispose();
+    if (!mounted) return;
+    setState(() {
+      _layers[_activeLayerIdx] = _activeLayer.copyMeta()..image = out;
+    });
+  }
+
   Future<void> _startEyedropperAt(Offset pt) async {
     final flat = await _flattenCanvas(includeBg: true);
     final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 640);
@@ -1356,7 +1704,10 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   void _finishEyedropper() {
     final sampled = _eyedropperColor;
     setState(() {
-      if (sampled != null) _brushColor = sampled;
+      if (sampled != null) {
+        _brushColor = sampled;
+        _recordRecentColor(sampled);
+      }
       _eyedropperPos = null;
       _eyedropperColor = null;
       _eyedropperPrevColor = null;
@@ -1540,614 +1891,1098 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final stageColor = widget.darkMode ? BrushlyTheme.darkStage : BrushlyTheme.lightStage;
+    final size = MediaQuery.sizeOf(context);
+    final isLandscape = size.width > size.height && size.width >= 560;
 
     return Scaffold(
       backgroundColor: stageColor,
       body: SafeArea(
         child: _loading
             ? const Center(child: CircularProgressIndicator())
-            : Stack(
-                children: [
-                  // Main Canvas Stage (double-tap outside canvas OR two-finger double-tap fits to screen)
-                  Positioned.fill(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.translucent,
-                      onDoubleTap: _animateFitToScreen,
-                      child: InteractiveViewer(
-                        transformationController: _viewCtrl,
-                        minScale: 0.2,
-                        maxScale: 10,
-                        panEnabled: _twoFingerNav,
-                        scaleEnabled: _twoFingerNav,
-                        boundaryMargin: const EdgeInsets.all(500),
-                        child: Center(
-                          child: FittedBox(
-                            fit: BoxFit.contain,
-                            child: Listener(
-                              onPointerDown: (e) {
-                                setState(() => _activePointers.add(e.pointer));
-                                if (_activePointers.length == 2) {
-                                  _twoFingerPeakCount = 2;
-                                  _twoFingerMoved = false;
-                                  _twoFingerStarts[e.pointer] = e.position;
-                                } else if (_activePointers.length == 1) {
-                                  _twoFingerPeakCount = 1;
-                                  _twoFingerStarts.clear();
-                                  _twoFingerStarts[e.pointer] = e.position;
-                                }
-                              },
-                              onPointerMove: (e) {
-                                final start = _twoFingerStarts[e.pointer];
-                                if (start != null && (e.position - start).distance > 18) {
-                                  _twoFingerMoved = true;
-                                }
-                              },
-                              onPointerUp: (e) {
-                                setState(() => _activePointers.remove(e.pointer));
-                                _twoFingerStarts.remove(e.pointer);
-                                if (_activePointers.isEmpty &&
-                                    _twoFingerPeakCount == 2 &&
-                                    !_twoFingerMoved) {
-                                  final now = DateTime.now().millisecondsSinceEpoch;
-                                  if (now - _lastTwoFingerTapMs < 360) {
-                                    _lastTwoFingerTapMs = 0;
-                                    _animateFitToScreen();
-                                  } else {
-                                    _lastTwoFingerTapMs = now;
-                                  }
-                                }
-                              },
-                              onPointerCancel: (e) {
-                                setState(() => _activePointers.remove(e.pointer));
-                                _twoFingerStarts.remove(e.pointer);
-                              },
-                              child: GestureDetector(
-                                onTapDown: _twoFingerNav ? null : _onCanvasTapDown,
-                                onTapUp: _twoFingerNav ? null : _onCanvasTapUp,
-                                onTapCancel: _twoFingerNav ? null : _onCanvasTapCancel,
-                                onPanStart: _twoFingerNav ? null : _onCanvasPanStart,
-                                onPanUpdate: _twoFingerNav ? null : _onCanvasPanUpdate,
-                                onPanEnd: _twoFingerNav ? null : _onCanvasPanEnd,
-                                child: Container(
-                                  width: _canvasSize.width,
-                                  height: _canvasSize.height,
-                                  decoration: BoxDecoration(
-                                    boxShadow: [
-                                      BoxShadow(
-                                        color: Colors.black.withValues(alpha: 0.14),
-                                        blurRadius: 18,
-                                        offset: const Offset(0, 6),
-                                      ),
-                                    ],
-                                  ),
-                                  child: Stack(
-                                    clipBehavior: Clip.none,
-                                    children: [
-                                      // Cached layer stack + background + guides (isolated from active stroke!)
-                                      Positioned.fill(
-                                        child: RepaintBoundary(
-                                          child: CustomPaint(
-                                            size: _canvasSize,
-                                            painter: StudioCanvasPainter(
-                                              canvasSize: _canvasSize,
-                                              layers: _layers,
-                                              bgMode: _bgMode,
-                                              zoomDisplay: _zoomDisplay,
-                                              grid: _grid,
-                                              manga: _manga,
-                                              rulerMode: _rulerMode,
-                                              rulerColor: _rulerColor,
-                                              symmetryMode: _symmetryMode,
-                                              symmetryColor: _symmetryColor,
-                                              radialDivisions: _radialDivisions,
-                                              straightAngleRad: _straightAngleRad,
-                                              selectionPath: _selectionDisplayPath,
-                                              marchingPhase: _marchingPhase,
-                                              eyedropperPos: _eyedropperPos,
-                                              eyedropperColor: _eyedropperColor,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                      // Ultra-fast isolated active stroke overlay (never rebuilds UI during drag!)
-                                      Positioned.fill(
-                                        child: IgnorePointer(
-                                          child: RepaintBoundary(
-                                            child: CustomPaint(
-                                              size: _canvasSize,
-                                              painter: _ActiveStrokePainter(
-                                                repaint: _previewTick,
-                                                pathProvider: () => _previewPath,
-                                                paintProvider: _buildActivePaint,
-                                                customPaintFn: _dabBrushApplies
-                                                    ? (canvas) => _paintDabStrokeWithSymmetry(
-                                                          canvas,
-                                                          _currentStroke,
-                                                          _currentStrokeTimes,
-                                                        )
-                                                    : null,
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                      if (_activeTool == StudioTool.transform)
-                                        _buildTransformCanvasOverlay(),
-                                      if (_pendingText != null)
-                                        _buildPendingTextCanvasOverlay(_pendingText!),
-                                    ],
-                                  ),
+            : isLandscape
+                ? _buildLandscapeStudio(scheme)
+                : _buildPortraitStudio(scheme),
+      ),
+    );
+  }
+
+  Widget _buildCanvasStage() {
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onDoubleTap: _animateFitToScreen,
+      child: InteractiveViewer(
+        transformationController: _viewCtrl,
+        minScale: 0.2,
+        maxScale: 10,
+        panEnabled: _twoFingerNav,
+        scaleEnabled: _twoFingerNav,
+        boundaryMargin: const EdgeInsets.all(500),
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.contain,
+            child: Transform.flip(
+              flipX: _mirrorView,
+              child: Listener(
+                onPointerDown: (e) {
+                  setState(() => _activePointers.add(e.pointer));
+                  final count = _activePointers.length;
+                  if (count > _twoFingerPeakCount) _twoFingerPeakCount = count;
+                  if (count == 1) {
+                    _twoFingerPeakCount = 1;
+                    _twoFingerMoved = false;
+                    _twoFingerStarts.clear();
+                    _twoFingerStarts[e.pointer] = e.position;
+                  } else {
+                    _twoFingerStarts[e.pointer] = e.position;
+                  }
+                },
+                onPointerMove: (e) {
+                  final start = _twoFingerStarts[e.pointer];
+                  if (start != null && (e.position - start).distance > 18) {
+                    _twoFingerMoved = true;
+                  }
+                },
+                onPointerUp: (e) {
+                  setState(() => _activePointers.remove(e.pointer));
+                  _twoFingerStarts.remove(e.pointer);
+                  if (_activePointers.isEmpty && !_twoFingerMoved) {
+                    if (_twoFingerPeakCount == 3) {
+                      _twoFingerUndoTimer?.cancel();
+                      if (_redoStack.isNotEmpty) {
+                        _redo();
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('Redo'),
+                              duration: Duration(milliseconds: 650),
+                            ),
+                          );
+                        }
+                      }
+                    } else if (_twoFingerPeakCount == 2) {
+                      final now = DateTime.now().millisecondsSinceEpoch;
+                      if (now - _lastTwoFingerTapMs < 320) {
+                        _twoFingerUndoTimer?.cancel();
+                        _lastTwoFingerTapMs = 0;
+                        _animateFitToScreen();
+                      } else {
+                        _lastTwoFingerTapMs = now;
+                        _twoFingerUndoTimer?.cancel();
+                        _twoFingerUndoTimer = Timer(const Duration(milliseconds: 260), () {
+                          if (mounted && _undoStack.isNotEmpty) {
+                            _undo();
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('Undo'),
+                                duration: Duration(milliseconds: 650),
+                              ),
+                            );
+                          }
+                        });
+                      }
+                    }
+                    _twoFingerPeakCount = 0;
+                  }
+                },
+                onPointerCancel: (e) {
+                  setState(() => _activePointers.remove(e.pointer));
+                  _twoFingerStarts.remove(e.pointer);
+                  if (_activePointers.isEmpty) _twoFingerPeakCount = 0;
+                },
+                child: GestureDetector(
+                  onTapDown: _twoFingerNav ? null : _onCanvasTapDown,
+                  onTapUp: _twoFingerNav ? null : _onCanvasTapUp,
+                  onTapCancel: _twoFingerNav ? null : _onCanvasTapCancel,
+                  onPanStart: _twoFingerNav ? null : _onCanvasPanStart,
+                  onPanUpdate: _twoFingerNav ? null : _onCanvasPanUpdate,
+                  onPanEnd: _twoFingerNav ? null : _onCanvasPanEnd,
+                  child: Container(
+                    width: _canvasSize.width,
+                    height: _canvasSize.height,
+                    decoration: BoxDecoration(
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.14),
+                          blurRadius: 18,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
+                    ),
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Positioned.fill(
+                          child: RepaintBoundary(
+                            child: CustomPaint(
+                              size: _canvasSize,
+                              painter: StudioCanvasPainter(
+                                canvasSize: _canvasSize,
+                                layers: _layers,
+                                bgMode: _bgMode,
+                                zoomDisplay: _zoomDisplay,
+                                grid: _grid,
+                                manga: _manga,
+                                rulerMode: _rulerMode,
+                                rulerColor: _rulerColor,
+                                symmetryMode: _symmetryMode,
+                                symmetryColor: _symmetryColor,
+                                radialDivisions: _radialDivisions,
+                                straightAngleRad: _straightAngleRad,
+                                selectionPath: _selectionDisplayPath,
+                                marchingPhase: _marchingPhase,
+                                eyedropperPos: _eyedropperPos,
+                                eyedropperColor: _eyedropperColor,
+                              ),
+                            ),
+                          ),
+                        ),
+                        Positioned.fill(
+                          child: IgnorePointer(
+                            child: RepaintBoundary(
+                              child: CustomPaint(
+                                size: _canvasSize,
+                                painter: _ActiveStrokePainter(
+                                  repaint: _previewTick,
+                                  pathProvider: () => _previewPath,
+                                  paintProvider: _buildActivePaint,
+                                  customPaintFn: _dabBrushApplies
+                                      ? (canvas) => _paintDabStrokeWithSymmetry(
+                                            canvas,
+                                            _currentStroke,
+                                            _currentStrokeTimes,
+                                          )
+                                      : null,
                                 ),
                               ),
                             ),
                           ),
                         ),
-                      ),
+                        if (_activeTool == StudioTool.transform) _buildTransformCanvasOverlay(),
+                        if (_pendingText != null) _buildPendingTextCanvasOverlay(_pendingText!),
+                      ],
                     ),
                   ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 
-                  // Draggable Reference Window
-                  if (_showRefWindow)
-                    Positioned(
-                      left: _refPos.dx,
-                      top: _refPos.dy,
-                      child: GestureDetector(
-                        onPanUpdate: (d) => setState(() => _refPos += d.delta),
-                        child: Material(
-                          elevation: 8,
-                          borderRadius: BorderRadius.circular(16),
-                          color: scheme.surfaceContainerLowest,
-                          child: SizedBox(
-                            width: 140,
-                            height: 170,
-                            child: Column(
-                              children: [
-                                Padding(
-                                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                                  child: Row(
-                                    children: [
-                                      const Text('Ref', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
-                                      const Spacer(),
-                                      InkWell(
-                                        onTap: () async {
-                                          final p = await ImagePicker().pickImage(source: ImageSource.gallery);
-                                          if (p != null) {
-                                            final codec = await ui.instantiateImageCodec(await p.readAsBytes());
-                                            final f = await codec.getNextFrame();
-                                            setState(() => _refImage = f.image);
-                                          }
-                                        },
-                                        child: const Icon(Icons.photo_outlined, size: 18),
-                                      ),
-                                      const SizedBox(width: 6),
-                                      InkWell(
-                                        onTap: () => setState(() => _showRefWindow = false),
-                                        child: const Icon(Icons.close, size: 18),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Expanded(
-                                  child: Padding(
-                                    padding: const EdgeInsets.all(6),
-                                    child: _refImage != null
-                                        ? RawImage(image: _refImage, fit: BoxFit.contain)
-                                        : Center(
-                                            child: Text(
-                                              'Tap photo icon',
-                                              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
-                                            ),
-                                          ),
-                                  ),
-                                ),
-                              ],
+  Widget _buildRefWindowOverlay(ColorScheme scheme) {
+    return Positioned(
+      left: _refPos.dx,
+      top: _refPos.dy,
+      child: GestureDetector(
+        onPanUpdate: (d) => setState(() => _refPos += d.delta),
+        child: Material(
+          elevation: 8,
+          borderRadius: BorderRadius.circular(16),
+          color: scheme.surfaceContainerLowest,
+          child: SizedBox(
+            width: 140,
+            height: 170,
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  child: Row(
+                    children: [
+                      const Text('Ref', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+                      const Spacer(),
+                      InkWell(
+                        onTap: () async {
+                          final p = await ImagePicker().pickImage(source: ImageSource.gallery);
+                          if (p != null) {
+                            final codec = await ui.instantiateImageCodec(await p.readAsBytes());
+                            final f = await codec.getNextFrame();
+                            setState(() => _refImage = f.image);
+                          }
+                        },
+                        child: const Icon(Icons.photo_outlined, size: 18),
+                      ),
+                      const SizedBox(width: 6),
+                      InkWell(
+                        onTap: () => setState(() => _showRefWindow = false),
+                        child: const Icon(Icons.close, size: 18),
+                      ),
+                    ],
+                  ),
+                ),
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.all(6),
+                    child: _refImage != null
+                        ? RawImage(image: _refImage, fit: BoxFit.contain)
+                        : Center(
+                            child: Text(
+                              'Tap photo icon',
+                              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
                             ),
+                          ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSelectionDoneChip() {
+    return BrushlyTip(
+      title: 'Done Selecting',
+      description: 'Exits ${_activeTool.label} and returns to Brush while keeping your selected area active.',
+      preferBelow: true,
+      child: FilledButton.icon(
+        style: FilledButton.styleFrom(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+          elevation: 4,
+        ),
+        onPressed: () {
+          final hadSelection = _selectionDisplayPath != null;
+          _setActiveTool(StudioTool.brush, announce: false);
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(
+                hadSelection
+                    ? 'Selection ready — drawing stays inside the selected area.'
+                    : 'Exited selection tool.',
+              ),
+              duration: const Duration(milliseconds: 1400),
+            ),
+          );
+        },
+        icon: const Icon(Icons.check, size: 18),
+        label: const Text('Done', style: TextStyle(fontWeight: FontWeight.w700)),
+      ),
+    );
+  }
+
+  Widget _buildSelectionActionsPill(ColorScheme scheme) {
+    return Material(
+      color: scheme.surface.withValues(alpha: 0.94),
+      elevation: 3,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: 'Invert Selection',
+              icon: const Icon(Icons.invert_colors_on, size: 18),
+              onPressed: _invertActiveSelection,
+            ),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: 'Fill Selection',
+              icon: const Icon(Icons.format_color_fill, size: 18),
+              onPressed: _fillActiveSelection,
+            ),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: 'Clear Inside',
+              icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+              onPressed: _clearInsideSelection,
+            ),
+            IconButton(
+              visualDensity: VisualDensity.compact,
+              tooltip: 'Deselect',
+              icon: const Icon(Icons.close, size: 18),
+              onPressed: _clearSelection,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMirrorBadge(ColorScheme scheme) {
+    return Material(
+      color: scheme.tertiaryContainer.withValues(alpha: 0.95),
+      elevation: 2,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(18),
+        onTap: () => setState(() => _mirrorView = false),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.flip, size: 14, color: scheme.onTertiaryContainer),
+              const SizedBox(width: 4),
+              Text(
+                'Mirrored',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: scheme.onTertiaryContainer,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _buildPrimaryTopBarActions(ColorScheme scheme, {required bool vertical}) {
+    final density = VisualDensity.compact;
+    return [
+      BrushlyTip(
+        title: 'Undo',
+        description: 'Reverts your last action (shortcut: two-finger tap).',
+        preferBelow: !vertical,
+        child: IconButton(
+          visualDensity: density,
+          icon: const Icon(Icons.undo, size: 21),
+          onPressed: _undoStack.isEmpty ? null : _undo,
+        ),
+      ),
+      BrushlyTip(
+        title: 'Redo',
+        description: 'Restores the last undone action (shortcut: three-finger tap).',
+        preferBelow: !vertical,
+        child: IconButton(
+          visualDensity: density,
+          icon: const Icon(Icons.redo, size: 21),
+          onPressed: _redoStack.isEmpty ? null : _redo,
+        ),
+      ),
+      BrushlyTip(
+        title: 'View & Grid Settings',
+        description: 'Toggle Grid, Mirror View, Manga Guides, Reference Window, Smooth Edges, and Dark/Light UI.',
+        preferBelow: !vertical,
+        child: IconButton(
+          visualDensity: density,
+          icon: Icon(Icons.tune, size: 21, color: _mirrorView ? scheme.primary : null),
+          onPressed: _openViewSettings,
+        ),
+      ),
+      BrushlyTip(
+        title: 'Selection Menu',
+        description: 'Select All, Invert, Fill, Clear Inside, Remove Selection, or Clear Layer.',
+        preferBelow: !vertical,
+        child: IconButton(
+          visualDensity: density,
+          icon: Icon(
+            Icons.select_all,
+            size: 21,
+            color: _selectionDisplayPath != null ? scheme.primary : null,
+          ),
+          onPressed: _openSelectionMenu,
+        ),
+      ),
+      BrushlyTip(
+        title: 'Stabilizer & Smooth Edges',
+        description: 'Smooths shaky strokes and lets you toggle anti-aliased Smooth Edges and fade taper.',
+        preferBelow: !vertical,
+        child: IconButton(
+          visualDensity: density,
+          icon: const Icon(Icons.gesture, size: 21),
+          onPressed: _openStabilizerSheet,
+        ),
+      ),
+      BrushlyTip(
+        title: 'Shape Tool',
+        description: 'Pick from 26 template shapes (lines, polygons, stars, hearts, clouds, manga bursts).',
+        preferBelow: !vertical,
+        child: IconButton(
+          visualDensity: density,
+          icon: Icon(
+            Icons.category_outlined,
+            size: 21,
+            color: _shapeMode != ShapeToolMode.off ? scheme.primary : null,
+          ),
+          onPressed: _openShapeSheet,
+        ),
+      ),
+      BrushlyTip(
+        title: 'Ruler & Symmetry',
+        description: 'Snap strokes to straight, circle, or radial rulers, or draw mirrored kaleidoscope art.',
+        preferBelow: !vertical,
+        child: IconButton(
+          visualDensity: density,
+          icon: Icon(
+            Icons.straighten,
+            size: 21,
+            color: (_rulerMode != RulerMode.off || _symmetryMode != SymmetryMode.off)
+                ? scheme.primary
+                : null,
+          ),
+          onPressed: _openRulerSheet,
+        ),
+      ),
+      BrushlyTip(
+        title: 'Export Artwork',
+        description: 'Choose PNG, Transparent PNG, or JPEG with quality control and save to Android Photos.',
+        preferBelow: !vertical,
+        child: IconButton(
+          visualDensity: density,
+          icon: const Icon(Icons.save_alt, size: 21),
+          onPressed: _openExportSheet,
+        ),
+      ),
+      BrushlyTip(
+        title: 'Materials & Textures',
+        description: 'Stamp royalty-free patterns or import your own custom image onto the canvas.',
+        preferBelow: !vertical,
+        child: IconButton(
+          visualDensity: density,
+          icon: const Icon(Icons.texture, size: 21),
+          onPressed: _openMaterialsSheet,
+        ),
+      ),
+    ];
+  }
+
+  Widget _buildLandscapeStudio(ColorScheme scheme) {
+    final hasSelectionBar = _selectionDisplayPath != null &&
+        _activeTool != StudioTool.lasso &&
+        _activeTool != StudioTool.magicWand &&
+        _pendingText == null;
+
+    return Row(
+      children: [
+        // LEFT VERTICAL TOOL RAIL
+        if (!_uiCollapsed)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(6, 6, 4, 6),
+            child: Material(
+              color: scheme.surface.withValues(alpha: 0.96),
+              elevation: 3,
+              borderRadius: BorderRadius.circular(22),
+              child: SizedBox(
+                width: 48,
+                child: Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: BrushlyTip(
+                        title: 'Save & Back',
+                        description: 'Saves your progress and returns to Canvases.',
+                        child: IconButton(
+                          visualDensity: VisualDensity.compact,
+                          icon: _saving
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.arrow_back, size: 20),
+                          onPressed: _saving ? null : _saveAndExit,
+                        ),
+                      ),
+                    ),
+                    const Divider(height: 6, indent: 8, endIndent: 8),
+                    Expanded(
+                      child: Scrollbar(
+                        controller: _leftRailScrollCtrl,
+                        thumbVisibility: true,
+                        thickness: 2.5,
+                        radius: const Radius.circular(4),
+                        child: SingleChildScrollView(
+                          controller: _leftRailScrollCtrl,
+                          padding: const EdgeInsets.only(bottom: 6),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: _buildPrimaryTopBarActions(scheme, vertical: true),
                           ),
                         ),
                       ),
                     ),
+                  ],
+                ),
+              ),
+            ),
+          ),
 
-                  // Top Bar
-                  if (!_uiCollapsed)
-                    Positioned(
-                      top: 8,
-                      left: 8,
-                      right: 8,
-                      child: Material(
-                        color: scheme.surface.withValues(alpha: 0.94),
-                        elevation: 2,
-                        borderRadius: BorderRadius.circular(24),
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                          child: Row(
+        // CENTER EXCLUSIVE DRAWING STAGE (maximum space!)
+        Expanded(
+          child: Stack(
+            clipBehavior: Clip.none,
+            children: [
+              Positioned.fill(child: _buildCanvasStage()),
+              if (_showRefWindow) _buildRefWindowOverlay(scheme),
+              if (_activeTool == StudioTool.lasso || _activeTool == StudioTool.magicWand)
+                Positioned(top: 8, left: 8, child: _buildSelectionDoneChip())
+              else if (_mirrorView)
+                Positioned(top: 8, left: 8, child: _buildMirrorBadge(scheme)),
+              if (hasSelectionBar)
+                Positioned(
+                  top: 8,
+                  right: 8,
+                  child: _buildSelectionActionsPill(scheme),
+                ),
+              if (_eyedropperActive && _eyedropperColor != null && _eyedropperPos != null)
+                Positioned(
+                  top: 12,
+                  left: 0,
+                  right: 0,
+                  child: IgnorePointer(child: Center(child: _buildEyedropperLoupe())),
+                ),
+              if (_pendingText != null ||
+                  _activeTool == StudioTool.transform ||
+                  (_activeTool == StudioTool.magicWand && !_uiCollapsed) ||
+                  (_activeTool == StudioTool.bucket && !_uiCollapsed))
+                Positioned(
+                  bottom: 8,
+                  left: 8,
+                  right: 8,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 520),
+                      child: _pendingText != null
+                          ? _buildPendingTextToolbar(_pendingText!)
+                          : _activeTool == StudioTool.transform
+                              ? _buildTransformBar()
+                              : _activeTool == StudioTool.magicWand
+                                  ? _buildMagicWandBar()
+                                  : _buildBucketBar(),
+                    ),
+                  ),
+                ),
+              if (_uiCollapsed)
+                Positioned(
+                  right: 10,
+                  bottom: 10,
+                  child: FloatingActionButton.small(
+                    tooltip: 'Show Toolbars',
+                    onPressed: () => setState(() => _uiCollapsed = false),
+                    child: const Icon(Icons.menu_open),
+                  ),
+                ),
+            ],
+          ),
+        ),
+
+        // OPTIONAL SLIM VERTICAL SLIDERS DRAWER (next to right rail)
+        if (!_uiCollapsed && _showLandscapeSliders && _pendingText == null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(2, 6, 2, 6),
+            child: Material(
+              color: scheme.surface.withValues(alpha: 0.96),
+              elevation: 3,
+              borderRadius: BorderRadius.circular(20),
+              child: SizedBox(
+                width: _isEraserMode ? 42 : 76,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      Expanded(
+                        child: Column(
+                          children: [
+                            Text(
+                              '${_activeStrokeSize.round()}',
+                              style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800),
+                            ),
+                            Expanded(
+                              child: RotatedBox(
+                                quarterTurns: 3,
+                                child: Slider(
+                                  value: _activeStrokeSize.clamp(1.0, 200.0).toDouble(),
+                                  min: 1,
+                                  max: 200,
+                                  onChanged: (v) => setState(() => _activeStrokeSize = v),
+                                ),
+                              ),
+                            ),
+                            Text(
+                              _isEraserMode ? 'E' : 'Sz',
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: scheme.onSurfaceVariant,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (!_isEraserMode)
+                        Expanded(
+                          child: Column(
                             children: [
-                              BrushlyTip(
-                                title: 'Undo',
-                                description: 'Reverts your last drawing or editing action.',
-                                preferBelow: true,
-                                child: IconButton(
-                                  icon: const Icon(Icons.undo),
-                                  onPressed: _undoStack.isEmpty ? null : _undo,
-                                ),
+                              Text(
+                                '${(_brushOpacity * 100).round()}',
+                                style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800),
                               ),
-                              BrushlyTip(
-                                title: 'Redo',
-                                description: 'Restores the last action you undid.',
-                                preferBelow: true,
-                                child: IconButton(
-                                  icon: const Icon(Icons.redo),
-                                  onPressed: _redoStack.isEmpty ? null : _redo,
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              BrushlyTip(
-                                title: 'View & Grid Settings',
-                                description: 'Toggle Grid, Manga Guides, Reference Window, Smooth Edges, Zoom mode, and Dark/Light UI.',
-                                preferBelow: true,
-                                child: IconButton(
-                                  icon: const Icon(Icons.tune),
-                                  onPressed: _openViewSettings,
-                                ),
-                              ),
-                              BrushlyTip(
-                                title: 'Selection Menu',
-                                description: 'Select All, Invert Selection, Remove Selection, or Clear Layer.',
-                                preferBelow: true,
-                                child: IconButton(
-                                  icon: const Icon(Icons.select_all),
-                                  onPressed: _openSelectionMenu,
-                                ),
-                              ),
-                              BrushlyTip(
-                                title: 'Stabilizer & Smooth Edges',
-                                description: 'Smooths shaky strokes and lets you toggle anti-aliased Smooth Edges and fade taper.',
-                                preferBelow: true,
-                                child: IconButton(
-                                  icon: const Icon(Icons.gesture),
-                                  onPressed: _openStabilizerSheet,
-                                ),
-                              ),
-                              BrushlyTip(
-                                title: 'Shape Tool',
-                                description: 'Pick from 26 template shapes (lines, polygons, stars, hearts, clouds, manga bursts).',
-                                preferBelow: true,
-                                child: IconButton(
-                                  icon: Icon(
-                                    Icons.category_outlined,
-                                    color: _shapeMode != ShapeToolMode.off ? scheme.primary : null,
+                              Expanded(
+                                child: RotatedBox(
+                                  quarterTurns: 3,
+                                  child: Slider(
+                                    value: _brushOpacity.clamp(0.05, 1.0).toDouble(),
+                                    min: 0.05,
+                                    max: 1.0,
+                                    onChanged: (v) => setState(() => _brushOpacity = v),
                                   ),
-                                  onPressed: _openShapeSheet,
                                 ),
                               ),
-                              BrushlyTip(
-                                title: 'Ruler & Symmetry',
-                                description: 'Snap strokes to straight, circle, or radial rulers, or draw mirrored kaleidoscope art.',
-                                preferBelow: true,
-                                child: IconButton(
-                                  icon: Icon(
-                                    Icons.straighten,
-                                    color: (_rulerMode != RulerMode.off || _symmetryMode != SymmetryMode.off)
-                                        ? scheme.primary
-                                        : null,
-                                  ),
-                                  onPressed: _openRulerSheet,
-                                ),
-                              ),
-                              BrushlyTip(
-                                title: 'Materials & Textures',
-                                description: 'Stamp royalty-free patterns or import your own custom image onto the canvas.',
-                                preferBelow: true,
-                                child: IconButton(
-                                  icon: const Icon(Icons.texture),
-                                  onPressed: _openMaterialsSheet,
-                                ),
-                              ),
-                              BrushlyTip(
-                                title: 'Export Artwork',
-                                description: 'Choose PNG, Transparent PNG, or JPEG with quality control and save to Android Photos.',
-                                preferBelow: true,
-                                child: IconButton(
-                                  icon: const Icon(Icons.save_alt),
-                                  onPressed: _openExportSheet,
+                              Text(
+                                'Op',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: scheme.onSurfaceVariant,
+                                  fontWeight: FontWeight.w700,
                                 ),
                               ),
                             ],
                           ),
                         ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // RIGHT VERTICAL BRUSH & LAYER RAIL
+        if (!_uiCollapsed)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 6, 6, 6),
+            child: Material(
+              color: scheme.surface.withValues(alpha: 0.96),
+              elevation: 3,
+              borderRadius: BorderRadius.circular(22),
+              child: SizedBox(
+                width: 48,
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    BrushlyTip(
+                      title: 'Quick Swap Brush / Eraser',
+                      description: 'Instantly toggles between Brush and Eraser.',
+                      child: IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          _activeTool == StudioTool.eraser ? Icons.cleaning_services : Icons.swap_horiz,
+                          size: 20,
+                        ),
+                        onPressed: () => setState(() {
+                          _activeTool = _activeTool == StudioTool.eraser
+                              ? StudioTool.brush
+                              : StudioTool.eraser;
+                        }),
                       ),
                     ),
-
-                  // Upper-left Done button when Lasso or Magic Wand is active
-                  if (_activeTool == StudioTool.lasso || _activeTool == StudioTool.magicWand)
-                    Positioned(
-                      top: _uiCollapsed ? 12 : 66,
-                      left: 10,
-                      child: BrushlyTip(
-                        title: 'Done Selecting',
-                        description: 'Exits ${_activeTool.label} and returns to Brush while keeping your selected area active.',
-                        preferBelow: true,
-                        child: FilledButton.icon(
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                            elevation: 4,
+                    BrushlyTip(
+                      title: 'Tool Picker (${_activeTool.label})',
+                      description: _toolDescription(_activeTool),
+                      child: IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(_toolIcon(_activeTool), color: scheme.primary, size: 21),
+                        onPressed: _openToolPicker,
+                      ),
+                    ),
+                    BrushlyTip(
+                      title: 'Brush Library',
+                      description: 'Browse, customize, and duplicate brushes.',
+                      child: InkWell(
+                        onTap: _openBrushLibrary,
+                        borderRadius: BorderRadius.circular(18),
+                        child: Container(
+                          width: 32,
+                          height: 32,
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(color: scheme.outline),
+                            color: scheme.surfaceContainerLowest,
                           ),
-                          onPressed: () {
-                            final hadSelection = _selectionDisplayPath != null;
-                            _setActiveTool(StudioTool.brush);
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  hadSelection
-                                      ? 'Selection ready — drawing stays inside the selected area.'
-                                      : 'Exited selection tool.',
-                                ),
-                                duration: const Duration(milliseconds: 1400),
-                              ),
-                            );
-                          },
-                          icon: const Icon(Icons.check, size: 18),
-                          label: const Text('Done', style: TextStyle(fontWeight: FontWeight.w700)),
+                          alignment: Alignment.center,
+                          child: Text(
+                            '${_activeStrokeSize.round()}',
+                            style: const TextStyle(fontSize: 10, fontWeight: FontWeight.w800),
+                          ),
                         ),
                       ),
                     ),
-
-                  // Eyedropper Live Zoomed Loupe Preview (finger never hides the color)
-                  if (_eyedropperActive && _eyedropperColor != null && _eyedropperPos != null)
-                    Positioned(
-                      top: 66,
-                      left: 0,
-                      right: 0,
-                      child: IgnorePointer(
-                        child: Center(
-                          child: _buildEyedropperLoupe(),
+                    BrushlyTip(
+                      title: 'Color Picker',
+                      description: 'Choose your color or pick from Recent colors.',
+                      child: InkWell(
+                        onTap: _openColorPicker,
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          width: 28,
+                          height: 28,
+                          decoration: BoxDecoration(
+                            color: _brushColor,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: scheme.outline),
+                          ),
                         ),
                       ),
                     ),
+                    BrushlyTip(
+                      title: 'Size & Opacity Sliders',
+                      description: 'Shows or hides the slim vertical Size & Opacity slider strip.',
+                      child: IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          Icons.linear_scale,
+                          size: 20,
+                          color: _showLandscapeSliders ? scheme.primary : null,
+                        ),
+                        onPressed: () => setState(() => _showLandscapeSliders = !_showLandscapeSliders),
+                      ),
+                    ),
+                    BrushlyTip(
+                      title: 'Layers (${_layers.length})',
+                      description: 'Add, reorder, blend, mask, flip, or change opacity of layers.',
+                      child: IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: Badge(
+                          label: Text('${_layers.length}'),
+                          child: const Icon(Icons.layers_outlined, size: 20),
+                        ),
+                        onPressed: _openLayersSheet,
+                      ),
+                    ),
+                    BrushlyTip(
+                      title: 'Hide Toolbars',
+                      description: 'Collapses side rails for full-screen drawing.',
+                      child: IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.fullscreen, size: 20),
+                        onPressed: () => setState(() => _uiCollapsed = true),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
 
-                  // Bottom Sliders & Dock
-                  Positioned(
-                    bottom: 8,
-                    left: 8,
-                    right: 8,
+  Widget _buildPortraitStudio(ColorScheme scheme) {
+    final hasSelectionBar = _selectionDisplayPath != null &&
+        _activeTool != StudioTool.lasso &&
+        _activeTool != StudioTool.magicWand &&
+        _pendingText == null;
+
+    return Stack(
+      children: [
+        Positioned.fill(child: _buildCanvasStage()),
+
+        if (_showRefWindow) _buildRefWindowOverlay(scheme),
+
+        // Top Bar with Export before Materials & visible horizontal scrollbar inside
+        if (!_uiCollapsed)
+          Positioned(
+            top: 8,
+            left: 8,
+            right: 8,
+            child: Material(
+              color: scheme.surface.withValues(alpha: 0.94),
+              elevation: 2,
+              borderRadius: BorderRadius.circular(24),
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Scrollbar(
+                  controller: _topBarScrollCtrl,
+                  thumbVisibility: true,
+                  thickness: 3,
+                  radius: const Radius.circular(4),
+                  child: SingleChildScrollView(
+                    controller: _topBarScrollCtrl,
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.fromLTRB(6, 2, 6, 4),
+                    child: Row(
+                      children: _buildPrimaryTopBarActions(scheme, vertical: false),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+
+        // Upper-left Done button (Lasso / Magic Wand) or Mirrored badge
+        if (_activeTool == StudioTool.lasso || _activeTool == StudioTool.magicWand)
+          Positioned(
+            top: _uiCollapsed ? 12 : 66,
+            left: 10,
+            child: _buildSelectionDoneChip(),
+          )
+        else if (_mirrorView)
+          Positioned(
+            top: _uiCollapsed ? 12 : 66,
+            left: 10,
+            child: _buildMirrorBadge(scheme),
+          ),
+
+        // Upper-right compact Selection Actions bar (only when a selection exists)
+        if (hasSelectionBar)
+          Positioned(
+            top: _uiCollapsed ? 12 : 66,
+            right: 10,
+            child: _buildSelectionActionsPill(scheme),
+          ),
+
+        // Eyedropper Live Zoomed Loupe Preview
+        if (_eyedropperActive && _eyedropperColor != null && _eyedropperPos != null)
+          Positioned(
+            top: 66,
+            left: 0,
+            right: 0,
+            child: IgnorePointer(
+              child: Center(child: _buildEyedropperLoupe()),
+            ),
+          ),
+
+        // Bottom Sliders & Dock
+        Positioned(
+          bottom: 8,
+          left: 8,
+          right: 8,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_pendingText != null) ...[
+                _buildPendingTextToolbar(_pendingText!),
+                const SizedBox(height: 6),
+              ] else if (_activeTool == StudioTool.transform) ...[
+                _buildTransformBar(),
+                const SizedBox(height: 6),
+              ] else if (_activeTool == StudioTool.magicWand && !_uiCollapsed) ...[
+                _buildMagicWandBar(),
+                const SizedBox(height: 6),
+              ] else if (_activeTool == StudioTool.bucket && !_uiCollapsed) ...[
+                _buildBucketBar(),
+                const SizedBox(height: 6),
+              ],
+              if (!_uiCollapsed && _pendingText == null) ...[
+                Material(
+                  color: scheme.surface.withValues(alpha: 0.94),
+                  elevation: 2,
+                  borderRadius: BorderRadius.circular(20),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        if (_pendingText != null) ...[
-                          _buildPendingTextToolbar(_pendingText!),
-                          const SizedBox(height: 6),
-                        ] else if (_activeTool == StudioTool.transform) ...[
-                          _buildTransformBar(),
-                          const SizedBox(height: 6),
-                        ] else if (_activeTool == StudioTool.magicWand && !_uiCollapsed) ...[
-                          _buildMagicWandBar(),
-                          const SizedBox(height: 6),
-                        ] else if (_activeTool == StudioTool.bucket && !_uiCollapsed) ...[
-                          _buildBucketBar(),
-                          const SizedBox(height: 6),
-                        ],
-                        if (!_uiCollapsed && _pendingText == null) ...[
-                          Material(
-                            color: scheme.surface.withValues(alpha: 0.94),
-                            elevation: 2,
-                            borderRadius: BorderRadius.circular(20),
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Row(
-                                    children: [
-                                      BrushlyTip(
-                                        title: _isEraserMode ? 'Eraser Size' : 'Brush Size',
-                                        description: _isEraserMode
-                                            ? 'Independent eraser width in pixels (does not change brush size).'
-                                            : 'Independent stroke width in pixels for Brush and Blur (does not change eraser size).',
-                                        child: SizedBox(
-                                          width: 44,
-                                          child: Text(
-                                            '${_activeStrokeSize.round()}px',
-                                            style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
-                                          ),
-                                        ),
-                                      ),
-                                      BrushlyTip(
-                                        title: _isEraserMode ? 'Smaller Eraser' : 'Smaller Brush',
-                                        description: _isEraserMode
-                                            ? 'Decreases eraser size by 2px.'
-                                            : 'Decreases brush size by 2px.',
-                                        child: IconButton(
-                                          iconSize: 18,
-                                          visualDensity: VisualDensity.compact,
-                                          icon: const Icon(Icons.remove_circle_outline),
-                                          onPressed: () => setState(() => _activeStrokeSize = (_activeStrokeSize - 2).clamp(1.0, 200.0).toDouble()),
-                                        ),
-                                      ),
-                                      Expanded(
-                                        child: Slider(
-                                          value: _activeStrokeSize.clamp(1.0, 200.0).toDouble(),
-                                          min: 1,
-                                          max: 200,
-                                          onChanged: (v) => setState(() => _activeStrokeSize = v),
-                                        ),
-                                      ),
-                                      BrushlyTip(
-                                        title: _isEraserMode ? 'Larger Eraser' : 'Larger Brush',
-                                        description: _isEraserMode
-                                            ? 'Increases eraser size by 2px.'
-                                            : 'Increases brush size by 2px.',
-                                        child: IconButton(
-                                          iconSize: 18,
-                                          visualDensity: VisualDensity.compact,
-                                          icon: const Icon(Icons.add_circle_outline),
-                                          onPressed: () => setState(() => _activeStrokeSize = (_activeStrokeSize + 2).clamp(1.0, 200.0).toDouble()),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                  if (!_isEraserMode)
-                                    Row(
-                                      children: [
-                                        BrushlyTip(
-                                          title: 'Opacity',
-                                          description: 'Controls how solid or see-through your brush, bucket fill, or blur stroke is.',
-                                          child: SizedBox(
-                                            width: 44,
-                                            child: Text(
-                                              '${(_brushOpacity * 100).round()}%',
-                                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
-                                            ),
-                                          ),
-                                        ),
-                                        BrushlyTip(
-                                          title: 'Lower Opacity',
-                                          description: 'Reduces tool opacity by 5%.',
-                                          child: IconButton(
-                                            iconSize: 18,
-                                            visualDensity: VisualDensity.compact,
-                                            icon: const Icon(Icons.remove_circle_outline),
-                                            onPressed: () => setState(() => _brushOpacity = (_brushOpacity - 0.05).clamp(0.05, 1.0).toDouble()),
-                                          ),
-                                        ),
-                                        Expanded(
-                                          child: Slider(
-                                            value: _brushOpacity.clamp(0.05, 1.0).toDouble(),
-                                            min: 0.05,
-                                            max: 1,
-                                            onChanged: (v) => setState(() => _brushOpacity = v),
-                                          ),
-                                        ),
-                                        BrushlyTip(
-                                          title: 'Higher Opacity',
-                                          description: 'Increases tool opacity by 5%.',
-                                          child: IconButton(
-                                            iconSize: 18,
-                                            visualDensity: VisualDensity.compact,
-                                            icon: const Icon(Icons.add_circle_outline),
-                                            onPressed: () => setState(() => _brushOpacity = (_brushOpacity + 0.05).clamp(0.05, 1.0).toDouble()),
-                                          ),
-                                        ),
-                                      ],
-                                    ),
-                                ],
+                        Row(
+                          children: [
+                            BrushlyTip(
+                              title: _isEraserMode ? 'Eraser Size' : 'Brush Size',
+                              description: _isEraserMode
+                                  ? 'Independent eraser width in pixels (does not change brush size).'
+                                  : 'Independent stroke width in pixels for Brush, Smudge, and Blur.',
+                              child: SizedBox(
+                                width: 44,
+                                child: Text(
+                                  '${_activeStrokeSize.round()}px',
+                                  style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(height: 6),
-                        ],
-                        Material(
-                          color: scheme.surface.withValues(alpha: 0.96),
-                          elevation: 3,
-                          borderRadius: BorderRadius.circular(24),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceAround,
-                              children: [
-                                BrushlyTip(
-                                  title: 'Quick Swap Brush / Eraser',
-                                  description: 'Instantly toggles between Brush and Eraser.',
-                                  child: IconButton(
-                                    icon: Icon(
-                                      _activeTool == StudioTool.eraser ? Icons.cleaning_services : Icons.swap_horiz,
-                                    ),
-                                    onPressed: () => setState(() {
-                                      _activeTool = _activeTool == StudioTool.eraser
-                                          ? StudioTool.brush
-                                          : StudioTool.eraser;
-                                    }),
-                                  ),
-                                ),
-                                BrushlyTip(
-                                  title: 'Tool Picker (${_activeTool.label})',
-                                  description: _toolDescription(_activeTool),
-                                  child: IconButton(
-                                    icon: Icon(_toolIcon(_activeTool), color: scheme.primary),
-                                    onPressed: _openToolPicker,
-                                  ),
-                                ),
-                                BrushlyTip(
-                                  title: 'Brush Library',
-                                  description: 'Browse, customize, and duplicate brushes (tap to open).',
-                                  child: InkWell(
-                                    onTap: _openBrushLibrary,
-                                    borderRadius: BorderRadius.circular(20),
-                                    child: Container(
-                                      width: 36,
-                                      height: 36,
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        border: Border.all(color: scheme.outline),
-                                        color: scheme.surfaceContainerLowest,
-                                      ),
-                                      alignment: Alignment.center,
-                                      child: Text(
-                                        '${_activeStrokeSize.round()}',
-                                        style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                BrushlyTip(
-                                  title: 'Color Picker',
-                                  description: 'Choose your drawing color or save colors to your palette.',
-                                  child: InkWell(
-                                    onTap: _openColorPicker,
-                                    borderRadius: BorderRadius.circular(10),
-                                    child: Container(
-                                      width: 30,
-                                      height: 30,
-                                      decoration: BoxDecoration(
-                                        color: _brushColor,
-                                        borderRadius: BorderRadius.circular(8),
-                                        border: Border.all(color: scheme.outline),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                BrushlyTip(
-                                  title: _uiCollapsed ? 'Show Toolbars' : 'Hide Toolbars',
-                                  description: 'Collapses or expands toolbars for a larger drawing view.',
-                                  child: IconButton(
-                                    icon: Icon(_uiCollapsed ? Icons.expand_less : Icons.expand_more),
-                                    onPressed: () => setState(() => _uiCollapsed = !_uiCollapsed),
-                                  ),
-                                ),
-                                BrushlyTip(
-                                  title: 'Layers (${_layers.length})',
-                                  description: 'Add, reorder, blend, mask, flip, or change opacity of layers.',
-                                  child: IconButton(
-                                    icon: Badge(
-                                      label: Text('${_layers.length}'),
-                                      child: const Icon(Icons.layers_outlined),
-                                    ),
-                                    onPressed: _openLayersSheet,
-                                  ),
-                                ),
-                                BrushlyTip(
-                                  title: 'Save & Back',
-                                  description: 'Saves your progress and returns to Canvases.',
-                                  child: IconButton(
-                                    icon: _saving
-                                        ? const SizedBox(
-                                            width: 18,
-                                            height: 18,
-                                            child: CircularProgressIndicator(strokeWidth: 2),
-                                          )
-                                        : const Icon(Icons.arrow_back),
-                                    onPressed: _saving ? null : _saveAndExit,
-                                  ),
-                                ),
-                              ],
+                            BrushlyTip(
+                              title: _isEraserMode ? 'Smaller Eraser' : 'Smaller Brush',
+                              description: _isEraserMode
+                                  ? 'Decreases eraser size by 2px.'
+                                  : 'Decreases brush size by 2px.',
+                              child: IconButton(
+                                iconSize: 18,
+                                visualDensity: VisualDensity.compact,
+                                icon: const Icon(Icons.remove_circle_outline),
+                                onPressed: () => setState(
+                                    () => _activeStrokeSize = (_activeStrokeSize - 2).clamp(1.0, 200.0).toDouble()),
+                              ),
                             ),
-                          ),
+                            Expanded(
+                              child: Slider(
+                                value: _activeStrokeSize.clamp(1.0, 200.0).toDouble(),
+                                min: 1,
+                                max: 200,
+                                onChanged: (v) => setState(() => _activeStrokeSize = v),
+                              ),
+                            ),
+                            BrushlyTip(
+                              title: _isEraserMode ? 'Larger Eraser' : 'Larger Brush',
+                              description: _isEraserMode
+                                  ? 'Increases eraser size by 2px.'
+                                  : 'Increases brush size by 2px.',
+                              child: IconButton(
+                                iconSize: 18,
+                                visualDensity: VisualDensity.compact,
+                                icon: const Icon(Icons.add_circle_outline),
+                                onPressed: () => setState(
+                                    () => _activeStrokeSize = (_activeStrokeSize + 2).clamp(1.0, 200.0).toDouble()),
+                              ),
+                            ),
+                          ],
                         ),
+                        if (!_isEraserMode)
+                          Row(
+                            children: [
+                              BrushlyTip(
+                                title: 'Opacity',
+                                description: 'Controls brush opacity, bucket fill alpha, or smudge/blur strength.',
+                                child: SizedBox(
+                                  width: 44,
+                                  child: Text(
+                                    '${(_brushOpacity * 100).round()}%',
+                                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                                  ),
+                                ),
+                              ),
+                              BrushlyTip(
+                                title: 'Lower Opacity',
+                                description: 'Reduces tool opacity by 5%.',
+                                child: IconButton(
+                                  iconSize: 18,
+                                  visualDensity: VisualDensity.compact,
+                                  icon: const Icon(Icons.remove_circle_outline),
+                                  onPressed: () => setState(
+                                      () => _brushOpacity = (_brushOpacity - 0.05).clamp(0.05, 1.0).toDouble()),
+                                ),
+                              ),
+                              Expanded(
+                                child: Slider(
+                                  value: _brushOpacity.clamp(0.05, 1.0).toDouble(),
+                                  min: 0.05,
+                                  max: 1,
+                                  onChanged: (v) => setState(() => _brushOpacity = v),
+                                ),
+                              ),
+                              BrushlyTip(
+                                title: 'Higher Opacity',
+                                description: 'Increases tool opacity by 5%.',
+                                child: IconButton(
+                                  iconSize: 18,
+                                  visualDensity: VisualDensity.compact,
+                                  icon: const Icon(Icons.add_circle_outline),
+                                  onPressed: () => setState(
+                                      () => _brushOpacity = (_brushOpacity + 0.05).clamp(0.05, 1.0).toDouble()),
+                                ),
+                              ),
+                            ],
+                          ),
                       ],
                     ),
                   ),
-                ],
+                ),
+                const SizedBox(height: 6),
+              ],
+              Material(
+                color: scheme.surface.withValues(alpha: 0.96),
+                elevation: 3,
+                borderRadius: BorderRadius.circular(24),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceAround,
+                    children: [
+                      BrushlyTip(
+                        title: 'Quick Swap Brush / Eraser',
+                        description: 'Instantly toggles between Brush and Eraser.',
+                        child: IconButton(
+                          icon: Icon(
+                            _activeTool == StudioTool.eraser ? Icons.cleaning_services : Icons.swap_horiz,
+                          ),
+                          onPressed: () => setState(() {
+                            _activeTool = _activeTool == StudioTool.eraser
+                                ? StudioTool.brush
+                                : StudioTool.eraser;
+                          }),
+                        ),
+                      ),
+                      BrushlyTip(
+                        title: 'Tool Picker (${_activeTool.label})',
+                        description: _toolDescription(_activeTool),
+                        child: IconButton(
+                          icon: Icon(_toolIcon(_activeTool), color: scheme.primary),
+                          onPressed: _openToolPicker,
+                        ),
+                      ),
+                      BrushlyTip(
+                        title: 'Brush Library',
+                        description: 'Browse, customize, and duplicate brushes (tap to open).',
+                        child: InkWell(
+                          onTap: _openBrushLibrary,
+                          borderRadius: BorderRadius.circular(20),
+                          child: Container(
+                            width: 36,
+                            height: 36,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              border: Border.all(color: scheme.outline),
+                              color: scheme.surfaceContainerLowest,
+                            ),
+                            alignment: Alignment.center,
+                            child: Text(
+                              '${_activeStrokeSize.round()}',
+                              style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w800),
+                            ),
+                          ),
+                        ),
+                      ),
+                      BrushlyTip(
+                        title: 'Color Picker',
+                        description: 'Choose your drawing color or pick from Recent colors.',
+                        child: InkWell(
+                          onTap: _openColorPicker,
+                          borderRadius: BorderRadius.circular(10),
+                          child: Container(
+                            width: 30,
+                            height: 30,
+                            decoration: BoxDecoration(
+                              color: _brushColor,
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: scheme.outline),
+                            ),
+                          ),
+                        ),
+                      ),
+                      BrushlyTip(
+                        title: _uiCollapsed ? 'Show Toolbars' : 'Hide Toolbars',
+                        description: 'Collapses or expands toolbars for a larger drawing view.',
+                        child: IconButton(
+                          icon: Icon(_uiCollapsed ? Icons.expand_less : Icons.expand_more),
+                          onPressed: () => setState(() => _uiCollapsed = !_uiCollapsed),
+                        ),
+                      ),
+                      BrushlyTip(
+                        title: 'Layers (${_layers.length})',
+                        description: 'Add, reorder, blend, mask, flip, or change opacity of layers.',
+                        child: IconButton(
+                          icon: Badge(
+                            label: Text('${_layers.length}'),
+                            child: const Icon(Icons.layers_outlined),
+                          ),
+                          onPressed: _openLayersSheet,
+                        ),
+                      ),
+                      BrushlyTip(
+                        title: 'Save & Back',
+                        description: 'Saves your progress and returns to Canvases.',
+                        child: IconButton(
+                          icon: _saving
+                              ? const SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : const Icon(Icons.arrow_back),
+                          onPressed: _saving ? null : _saveAndExit,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               ),
-      ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -2160,9 +2995,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
         StudioTool.eraser => Icons.cleaning_services_outlined,
         StudioTool.smudge => Icons.blur_on,
         StudioTool.blur => Icons.water_drop_outlined,
-        StudioTool.specialPen => Icons.star_outline,
         StudioTool.bucket => Icons.format_color_fill,
-        StudioTool.vector => Icons.timeline,
         StudioTool.text => Icons.text_fields,
         StudioTool.frameDivider => Icons.grid_view,
         StudioTool.eyedropper => Icons.colorize,
@@ -2170,21 +3003,19 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       };
 
   String _toolDescription(StudioTool t) => switch (t) {
-        StudioTool.transform => 'Drag to move the active layer around the canvas.',
+        StudioTool.transform => 'Drag, scale, rotate, or flip the active layer.',
         StudioTool.magicWand => 'Tap any area to smart-select edges inside outlines (supports Add, Remove & Gap Recognition).',
         StudioTool.lasso => 'Draw a freehand loop to select an area (pauses Shape Tool while active).',
         StudioTool.filter => 'Open brightness, contrast, saturation, blur, grayscale & invert adjustments.',
         StudioTool.brush => 'Draw smooth strokes with your selected brush and color.',
         StudioTool.eraser => 'Erase pixels cleanly on the active layer.',
-        StudioTool.smudge => 'Drag to gently soften and blend nearby strokes.',
+        StudioTool.smudge => 'Drag to pick up and smear existing colors smoothly on the active layer.',
         StudioTool.blur => 'Brush directly over existing artwork to softly blur background details.',
-        StudioTool.specialPen => 'Draw decorative and specialty strokes with custom brush settings.',
         StudioTool.bucket => 'Smart flood fill using edge detection to fill cleanly inside shapes with zero white gap.',
-        StudioTool.vector => 'Draw clean crisp lines and curves for sharp illustrations.',
-        StudioTool.text => 'Add text, then drag, resize, and rotate it before applying to the layer.',
+        StudioTool.text => 'Add text, pick a font, then drag, resize, and rotate it before applying.',
         StudioTool.frameDivider => 'Insert evenly spaced manga/comic panel borders.',
         StudioTool.eyedropper => 'Hold and drag across the canvas to preview and pick any color.',
-        StudioTool.canvas => 'Open view, grid, manga guides, smooth edges, and theme settings.',
+        StudioTool.canvas => 'Open view, grid, mirror view, manga guides, smooth edges, and theme settings.',
       };
 
   void _openToolPicker() {
@@ -2212,10 +3043,19 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                 onPressed: () {
                   Navigator.of(context).pop();
                   if (tool == StudioTool.filter) {
+                    if (_activeTool == StudioTool.lasso || _activeTool == StudioTool.magicWand) {
+                      _setActiveTool(StudioTool.brush, announce: false);
+                    }
                     _openFilterModal();
                   } else if (tool == StudioTool.text) {
+                    if (_activeTool == StudioTool.lasso || _activeTool == StudioTool.magicWand) {
+                      _setActiveTool(StudioTool.brush, announce: false);
+                    }
                     _openTextModal();
                   } else if (tool == StudioTool.frameDivider) {
+                    if (_activeTool == StudioTool.lasso || _activeTool == StudioTool.magicWand) {
+                      _setActiveTool(StudioTool.brush, announce: false);
+                    }
                     _openFrameModal();
                   } else if (tool == StudioTool.canvas) {
                     _openViewSettings();
@@ -2240,10 +3080,12 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       builder: (_) => ColorPickerSheet(
         initialColor: _brushColor,
         palette: _palette,
+        recentColors: _recentColors,
         onColorChanged: (c) => setState(() => _brushColor = c),
         onSavePaletteColor: (c) => setState(() {
           final v = c.toARGB32();
           if (!_palette.contains(v)) _palette.add(v);
+          _recordRecentColor(c);
         }),
       ),
     );
@@ -2257,12 +3099,14 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
         brushes: _brushes,
         activeBrush: _activeBrush,
         brushColor: _brushColor,
-        onSelectBrush: (b) => setState(() {
-          _activeBrush = b;
-          _brushSize = b.size;
-          _brushOpacity = b.opacity;
-          _activeTool = StudioTool.brush;
-        }),
+        onSelectBrush: (b) {
+          setState(() {
+            _activeBrush = b;
+            _brushSize = b.size;
+            _brushOpacity = b.opacity;
+          });
+          _setActiveTool(StudioTool.brush, announce: false);
+        },
         onUpdateBrush: (updated) => setState(() {
           final idx = _brushes.indexWhere((b) => b.id == updated.id);
           if (idx >= 0) _brushes[idx] = updated;
@@ -2458,6 +3302,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                   },
                 ),
                 SwitchListTile(
+                  title: const Text('Mirror View (Flip Canvas)'),
+                  subtitle: const Text('Flips your view horizontally to check proportions without editing layers'),
+                  value: _mirrorView,
+                  onChanged: (v) {
+                    setState(() => _mirrorView = v);
+                    setS(() {});
+                  },
+                ),
+                SwitchListTile(
                   title: const Text('Grid Overlay'),
                   value: _grid.enabled,
                   onChanged: (v) {
@@ -2578,42 +3431,27 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
               ActionChip(
                 label: const Text('Invert Selection'),
                 onPressed: () {
-                  if (_selectionMask != null && _selMaskW > 0 && _selMaskH > 0) {
-                    final inv = Uint8List(_selectionMask!.length);
-                    for (var i = 0; i < inv.length; i++) {
-                      inv[i] = _selectionMask![i] == 1 ? 0 : 1;
-                    }
-                    final sx = _canvasSize.width / _selMaskW;
-                    final sy = _canvasSize.height / _selMaskH;
-                    setState(() {
-                      _selectionMask = inv;
-                      _selectionDisplayPath = RasterOps.maskToBoundaryPath(
-                        mask: inv,
-                        maskWidth: _selMaskW,
-                        maskHeight: _selMaskH,
-                        scaleX: sx,
-                        scaleY: sy,
-                      );
-                      _selectionClipPath = RasterOps.maskToFillPath(
-                        mask: inv,
-                        maskWidth: _selMaskW,
-                        maskHeight: _selMaskH,
-                        scaleX: sx,
-                        scaleY: sy,
-                      );
-                    });
-                  } else if (_selectionClipPath != null) {
-                    final full = Path()..addRect(Offset.zero & _canvasSize);
-                    try {
-                      final invPath = Path.combine(PathOperation.difference, full, _selectionClipPath!);
-                      setState(() {
-                        _selectionDisplayPath = invPath;
-                        _selectionClipPath = invPath;
-                      });
-                    } catch (_) {}
-                  }
+                  _invertActiveSelection();
                   Navigator.of(context).pop();
                 },
+              ),
+              ActionChip(
+                label: const Text('Fill Selection'),
+                onPressed: _selectionClipPath == null
+                    ? null
+                    : () async {
+                        Navigator.of(context).pop();
+                        await _fillActiveSelection();
+                      },
+              ),
+              ActionChip(
+                label: const Text('Clear Inside'),
+                onPressed: _selectionClipPath == null
+                    ? null
+                    : () async {
+                        Navigator.of(context).pop();
+                        await _clearInsideSelection();
+                      },
               ),
               ActionChip(
                 label: const Text('Select All'),

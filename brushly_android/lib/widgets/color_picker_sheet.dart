@@ -8,12 +8,14 @@ class ColorPickerSheet extends StatefulWidget {
     required this.palette,
     required this.onColorChanged,
     required this.onSavePaletteColor,
+    this.recentColors = const [],
   });
 
   final Color initialColor;
   final List<int> palette;
   final ValueChanged<Color> onColorChanged;
   final ValueChanged<Color> onSavePaletteColor;
+  final List<Color> recentColors;
 
   @override
   State<ColorPickerSheet> createState() => _ColorPickerSheetState();
@@ -152,6 +154,47 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
                   ),
                 ],
               ),
+              if (widget.recentColors.isNotEmpty) ...[
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Recent',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final rc in widget.recentColors)
+                        GestureDetector(
+                          onTap: () => setState(() {
+                            _hsv = HSVColor.fromColor(rc);
+                            _alpha = rc.a;
+                            _emit();
+                          }),
+                          child: Container(
+                            width: 26,
+                            height: 26,
+                            decoration: BoxDecoration(
+                              color: rc,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: scheme.outlineVariant),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
               const SizedBox(height: 8),
               SegmentedButton<int>(
                 segments: const [
