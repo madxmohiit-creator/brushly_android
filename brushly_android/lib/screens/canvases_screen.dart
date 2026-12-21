@@ -125,14 +125,14 @@ class _CanvasesScreenState extends State<CanvasesScreen> {
                     children: [
                       Row(
                         children: [
-                          Container(
-                            width: 34,
-                            height: 34,
-                            decoration: BoxDecoration(
-                              color: scheme.primary,
-                              borderRadius: BorderRadius.circular(10),
+                          ClipRRect(
+                            borderRadius: BorderRadius.circular(10),
+                            child: Image.asset(
+                              'assets/images/brushly_logo.png',
+                              width: 34,
+                              height: 34,
+                              fit: BoxFit.cover,
                             ),
-                            child: Icon(Icons.palette_outlined, color: scheme.onPrimary, size: 19),
                           ),
                           const SizedBox(width: 10),
                           const Expanded(
@@ -330,14 +330,14 @@ class _CanvasesScreenState extends State<CanvasesScreen> {
       appBar: AppBar(
         title: Row(
           children: [
-            Container(
-              width: 34,
-              height: 34,
-              decoration: BoxDecoration(
-                color: scheme.primary,
-                borderRadius: BorderRadius.circular(10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: Image.asset(
+                'assets/images/brushly_logo.png',
+                width: 34,
+                height: 34,
+                fit: BoxFit.cover,
               ),
-              child: Icon(Icons.palette_outlined, color: scheme.onPrimary, size: 20),
             ),
             const SizedBox(width: 10),
             const Text(
