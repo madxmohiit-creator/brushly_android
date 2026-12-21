@@ -2,6 +2,7 @@ import 'dart:math' as math;
 import 'package:material_ui/material_ui.dart';
 import '../data/presets.dart';
 import '../models/studio_models.dart';
+import '../utils/brush_engine.dart';
 
 class BrushLibrarySheet extends StatefulWidget {
   const BrushLibrarySheet({
@@ -245,6 +246,28 @@ class _BrushStrokePreviewPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
+    final pts = <Offset>[];
+    for (var i = 0; i <= 28; i++) {
+      final t = i / 28;
+      final x = 10 + t * (size.width - 20);
+      final y = size.height / 2 + math.sin(t * math.pi * 2) * (size.height * 0.24);
+      pts.add(Offset(x, y));
+    }
+
+    if (BrushEngine.shouldUseDabEngine(brush)) {
+      BrushEngine.paintDabStroke(
+        canvas: canvas,
+        pts: pts,
+        brush: brush,
+        color: color,
+        brushSize: (brush.size * 0.48).clamp(4.0, 20.0).toDouble(),
+        opacity: brush.opacity.clamp(0.3, 1.0).toDouble(),
+        isEraser: false,
+        seed: brush.id.hashCode,
+      );
+      return;
+    }
+
     final p = Paint()
       ..color = color.withValues(alpha: brush.opacity.clamp(0.25, 1.0).toDouble())
       ..style = PaintingStyle.stroke
@@ -254,20 +277,30 @@ class _BrushStrokePreviewPainter extends CustomPainter {
       p.maskFilter = MaskFilter.blur(BlurStyle.normal, (1 - brush.hardness) * 4);
     }
     final path = Path();
-    for (var i = 0; i <= 32; i++) {
-      final t = i / 32;
-      final x = 10 + t * (size.width - 20);
-      final y = size.height / 2 + math.sin(t * math.pi * 2) * (size.height * 0.24);
+    for (var i = 0; i < pts.length; i++) {
       if (i == 0) {
-        path.moveTo(x, y);
+        path.moveTo(pts[i].dx, pts[i].dy);
       } else {
-        path.lineTo(x, y);
+        path.lineTo(pts[i].dx, pts[i].dy);
       }
     }
     canvas.drawPath(path, p);
   }
 
   @override
-  bool shouldRepaint(covariant _BrushStrokePreviewPainter oldDelegate) =>
-      oldDelegate.brush.id != brush.id || oldDelegate.color != color;
+  bool shouldRepaint(covariant _BrushStrokePreviewPainter oldDelegate) {
+    final a = oldDelegate.brush;
+    final b = brush;
+    return oldDelegate.color != color ||
+        a.id != b.id ||
+        a.size != b.size ||
+        a.opacity != b.opacity ||
+        a.hardness != b.hardness ||
+        a.spacing != b.spacing ||
+        a.flow != b.flow ||
+        a.scatter != b.scatter ||
+        a.jitter != b.jitter ||
+        a.taper != b.taper ||
+        a.grain != b.grain;
+  }
 }

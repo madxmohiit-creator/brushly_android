@@ -209,10 +209,12 @@ class BrushlyStorage {
   }
 
   /// Directly saves exported artwork into Android Photos (`Pictures/Brushly`).
+  /// When [mimeType] is `image/jpeg`, native Kotlin compresses the PNG bytes at [jpegQuality].
   static Future<String> saveToAndroidPhotos({
     required Uint8List bytes,
     required String fileName,
     String mimeType = 'image/png',
+    int jpegQuality = 90,
   }) async {
     final result = await _galleryChannel.invokeMethod<String>(
       'saveImageToPhotos',
@@ -220,6 +222,7 @@ class BrushlyStorage {
         'bytes': bytes,
         'fileName': fileName,
         'mimeType': mimeType,
+        'jpegQuality': jpegQuality,
       },
     );
     return result ?? 'Pictures/Brushly/$fileName';

@@ -128,6 +128,10 @@ const List<BrushPreset> kDefaultBrushes = [
   BrushPreset(id: 'screentone', name: 'Screentone Dot', category: 'Comic', tab: 'Basic', size: 24, opacity: 0.75, hardness: 0.95, spacing: 0.45, grain: 0.5),
   BrushPreset(id: 'calligraphy', name: 'Calligraphy Nib', category: 'Ink', tab: 'Featured', size: 14, opacity: 1.0, hardness: 0.96, spacing: 0.06, taper: 0.35),
   BrushPreset(id: 'sparkle', name: 'Star Sparkle', category: 'Simple', tab: 'Featured', size: 20, opacity: 0.9, hardness: 0.9, spacing: 0.4, scatter: 0.8, jitter: 0.6, isSpecial: true),
+  BrushPreset(id: 'ink_bristle', name: 'Ink Bristle', category: 'Paint', tab: 'Featured', size: 18, opacity: 0.92, hardness: 0.85, spacing: 0.14, grain: 0.55, jitter: 0.25),
+  BrushPreset(id: 'chalk_pastel', name: 'Chalk Pastel', category: 'Sketch', tab: 'Featured', size: 26, opacity: 0.72, hardness: 0.4, spacing: 0.16, grain: 0.92, jitter: 0.35, scatter: 0.18),
+  BrushPreset(id: 'dry_brush', name: 'Dry Brush', category: 'Paint', tab: 'Basic', size: 24, opacity: 0.78, hardness: 0.7, spacing: 0.15, grain: 0.78, jitter: 0.3),
+  BrushPreset(id: 'confetti_spray', name: 'Confetti Spray', category: 'Airbrush', tab: 'Featured', size: 28, opacity: 0.85, hardness: 0.88, spacing: 0.28, scatter: 1.0, jitter: 0.75, grain: 0.1),
 ];
 
 const List<int> kDefaultPalette = [

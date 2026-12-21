@@ -8,12 +8,14 @@ import '../data/font_catalog.dart';
 import '../data/presets.dart';
 import '../models/studio_models.dart';
 import '../theme/brushly_theme.dart';
+import '../utils/brush_engine.dart';
 import '../utils/geometry.dart';
 import '../utils/raster_ops.dart';
 import '../utils/storage.dart';
 import '../widgets/brush_library_sheet.dart';
 import '../widgets/brushly_tip.dart';
 import '../widgets/color_picker_sheet.dart';
+import '../widgets/export_sheet.dart';
 import '../widgets/font_picker_sheet.dart';
 import '../widgets/layer_panel_sheet.dart';
 import '../widgets/pattern_painter.dart';
@@ -39,8 +41,11 @@ class StudioEditorScreen extends StatefulWidget {
   State<StudioEditorScreen> createState() => _StudioEditorScreenState();
 }
 
-class _StudioEditorScreenState extends State<StudioEditorScreen> {
+class _StudioEditorScreenState extends State<StudioEditorScreen>
+    with SingleTickerProviderStateMixin {
   final TransformationController _viewCtrl = TransformationController();
+  late final AnimationController _viewAnimCtrl;
+  Animation<Matrix4>? _viewAnim;
   late Size _canvasSize;
 
   List<StudioLayer> _layers = [];
@@ -112,6 +117,24 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   ui.Image? _blurSourceBlurred;
   bool _blurApplying = false;
 
+  // Expressive dab brush seed (keeps live preview & commit identical!)
+  int _strokeSeed = 1;
+
+  // Interactive Transform state (Move, Scale, Rotate, Flip, Apply/Cancel)
+  ({double ox, double oy, double scale, double rot, ui.Image? image})? _transformBackup;
+  Offset? _transformPivotStart;
+  double _transformStartScale = 1.0;
+  double _transformStartRot = 0.0;
+  double _transformStartDist = 1.0;
+  double _transformStartAngle = 0.0;
+  String? _transformDragMode; // 'move' | 'scale' | 'rotate'
+
+  // Two-finger double-tap fit-to-screen tracker (zero delay on single-tap dots!)
+  int _lastTwoFingerTapMs = 0;
+  bool _twoFingerMoved = false;
+  final Map<int, Offset> _twoFingerStarts = {};
+  int _twoFingerPeakCount = 0;
+
   bool _loading = true;
   bool _saving = false;
   final Set<int> _activePointers = {};
@@ -127,6 +150,12 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   Path? _selectionClipPath;
   Timer? _antsTimer;
   double _marchingPhase = 0;
+
+  bool get _dabBrushApplies =>
+      !_shapeApplies &&
+      !_isEraserMode &&
+      (_activeTool == StudioTool.brush || _activeTool == StudioTool.specialPen) &&
+      BrushEngine.shouldUseDabEngine(_activeBrush);
 
   bool get _shapeApplies =>
       _shapeMode != ShapeToolMode.off &&
@@ -160,6 +189,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       widget.project.width.toDouble(),
       widget.project.height.toDouble(),
     );
+    _viewAnimCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+    )..addListener(() {
+        final anim = _viewAnim;
+        if (anim != null) {
+          _viewCtrl.value = anim.value;
+        }
+      });
     _initLayers();
     _antsTimer = Timer.periodic(const Duration(milliseconds: 120), (_) {
       if (_selectionDisplayPath != null && mounted) {
@@ -168,11 +206,21 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     });
   }
 
+  void _animateFitToScreen() {
+    if (_viewCtrl.value == Matrix4.identity()) return;
+    _viewAnim = Matrix4Tween(
+      begin: _viewCtrl.value.clone(),
+      end: Matrix4.identity(),
+    ).animate(CurvedAnimation(parent: _viewAnimCtrl, curve: Curves.easeOutCubic));
+    _viewAnimCtrl.forward(from: 0);
+  }
+
   @override
   void dispose() {
     _antsTimer?.cancel();
     _blurSourceBlurred?.dispose();
     _previewTick.dispose();
+    _viewAnimCtrl.dispose();
     _viewCtrl.dispose();
     super.dispose();
   }
@@ -299,23 +347,40 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     }
   }
 
-  Future<void> _exportToAndroidPhotos() async {
+  void _openExportSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => ExportSheet(
+        canvasWidth: _canvasSize.width.round(),
+        canvasHeight: _canvasSize.height.round(),
+        projectTitle: widget.project.title,
+        onExport: _exportWithFormat,
+      ),
+    );
+  }
+
+  Future<void> _exportWithFormat(ExportFormat format, int jpegQuality) async {
     final messenger = ScaffoldMessenger.of(context);
     try {
-      final flat = await _flattenCanvas(includeBg: true);
+      final includeBg = format != ExportFormat.transparentPng;
+      final flat = await _flattenCanvas(includeBg: includeBg);
       final data = await flat.toByteData(format: ui.ImageByteFormat.png);
       flat.dispose();
       if (data == null) throw StateError('Unable to encode image.');
-      final safeName = widget.project.title
-          .replaceAll(RegExp(r'[^a-zA-Z0-9_-]+'), '_')
-          .trim();
-      final fileName = '${safeName.isEmpty ? 'Brushly' : safeName}_${DateTime.now().millisecondsSinceEpoch}.png';
+      final fileName = buildExportFileName(widget.project.title, format);
       await BrushlyStorage.saveToAndroidPhotos(
         bytes: data.buffer.asUint8List(),
         fileName: fileName,
+        mimeType: format.mimeType,
+        jpegQuality: jpegQuality,
       );
       messenger.showSnackBar(
-        SnackBar(content: Text('Saved $fileName to Android Photos (Pictures/Brushly).')),
+        SnackBar(
+          content: Text(
+            'Saved $fileName (${format.label}${format == ExportFormat.jpeg ? ' $jpegQuality%' : ''}) to Pictures/Brushly.',
+          ),
+        ),
       );
     } catch (e) {
       messenger.showSnackBar(
@@ -396,6 +461,19 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
 
   void _setActiveTool(StudioTool tool, {bool announce = true}) {
     setState(() {
+      if (tool == StudioTool.transform && _activeTool != StudioTool.transform) {
+        final l = _activeLayer;
+        _transformBackup = (
+          ox: l.offsetX,
+          oy: l.offsetY,
+          scale: l.scale,
+          rot: l.rotation,
+          image: l.image,
+        );
+      } else if (_activeTool == StudioTool.transform && tool != StudioTool.transform) {
+        _transformBackup = null;
+        _transformDragMode = null;
+      }
       if (tool == StudioTool.lasso) {
         if (_shapeMode != ShapeToolMode.off) {
           _savedShapeBeforeLasso = _shapeMode;
@@ -417,6 +495,108 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
         _savedShapeBeforeLasso = null;
       }
       _activeTool = tool;
+    });
+  }
+
+  Future<void> _applyLayerTransform() async {
+    final layer = _activeLayer;
+    final img = layer.image;
+    if (img == null) {
+      _transformBackup = null;
+      _setActiveTool(StudioTool.brush, announce: false);
+      return;
+    }
+    final w = _canvasSize.width;
+    final h = _canvasSize.height;
+    final rec = ui.PictureRecorder();
+    final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w, h));
+    c.translate(w / 2 + layer.offsetX, h / 2 + layer.offsetY);
+    c.rotate(layer.rotation);
+    c.scale(layer.scale);
+    c.translate(-w / 2, -h / 2);
+    c.drawImageRect(
+      img,
+      Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
+      Rect.fromLTWH(0, 0, w, h),
+      Paint()
+        ..filterQuality = FilterQuality.high
+        ..isAntiAlias = true,
+    );
+    final pic = rec.endRecording();
+    final baked = await pic.toImage(w.round(), h.round());
+    pic.dispose();
+    if (!mounted) return;
+    final backup = _transformBackup;
+    // Push pre-transform state onto undo stack cleanly.
+    if (backup != null) {
+      _undoStack.add(
+        _layers.asMap().entries.map((e) {
+          if (e.key == _activeLayerIdx) {
+            return e.value.copyMeta()
+              ..image = backup.image
+              ..offsetX = backup.ox
+              ..offsetY = backup.oy
+              ..scale = backup.scale
+              ..rotation = backup.rot;
+          }
+          return e.value.copyMeta();
+        }).toList(),
+      );
+      if (_undoStack.length > 25) _undoStack.removeAt(0);
+      _redoStack.clear();
+    }
+    setState(() {
+      _layers[_activeLayerIdx] = layer.copyMeta()
+        ..image = baked
+        ..offsetX = 0
+        ..offsetY = 0
+        ..scale = 1.0
+        ..rotation = 0.0;
+      _transformBackup = null;
+      _transformDragMode = null;
+      _activeTool = StudioTool.brush;
+    });
+  }
+
+  void _cancelLayerTransform() {
+    final backup = _transformBackup;
+    setState(() {
+      if (backup != null) {
+        _activeLayer
+          ..offsetX = backup.ox
+          ..offsetY = backup.oy
+          ..scale = backup.scale
+          ..rotation = backup.rot
+          ..image = backup.image;
+      }
+      _transformBackup = null;
+      _transformDragMode = null;
+      _activeTool = StudioTool.brush;
+    });
+  }
+
+  Future<void> _flipActiveLayerTransform({required bool horizontal}) async {
+    final layer = _activeLayer;
+    final img = layer.image;
+    if (img == null) return;
+    final w = _canvasSize.width;
+    final h = _canvasSize.height;
+    final rec = ui.PictureRecorder();
+    final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w, h));
+    c.translate(horizontal ? w : 0, horizontal ? 0 : h);
+    c.scale(horizontal ? -1 : 1, horizontal ? 1 : -1);
+    c.drawImageRect(
+      img,
+      Rect.fromLTWH(0, 0, img.width.toDouble(), img.height.toDouble()),
+      Rect.fromLTWH(0, 0, w, h),
+      Paint()..filterQuality = FilterQuality.medium,
+    );
+    final pic = rec.endRecording();
+    final flipped = await pic.toImage(w.round(), h.round());
+    pic.dispose();
+    if (!mounted) return;
+    setState(() {
+      _layers[_activeLayerIdx] = layer.copyMeta()..image = flipped;
     });
   }
 
@@ -445,6 +625,12 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
   }
 
   Future<void> _stampTapDot(Offset pt) async {
+    _strokeSeed++;
+    if (_dabBrushApplies) {
+      _pushUndo();
+      await _commitDabStrokeToActiveLayer([pt], const [0.0]);
+      return;
+    }
     final radius = math.max(0.75, _activeStrokeSize * 0.5);
     final copies = GeometryUtils.expandSymmetry(
       pt,
@@ -473,6 +659,81 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     }
     _pushUndo();
     await _commitPathToActiveLayer(dotPath, paint);
+  }
+
+  Future<void> _commitDabStrokeToActiveLayer(
+    List<Offset> pts,
+    List<double> times,
+  ) async {
+    final layer = _activeLayer;
+    final w = _canvasSize.width.round();
+    final h = _canvasSize.height.round();
+    final rec = ui.PictureRecorder();
+    final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+    if (layer.image != null) {
+      c.drawImage(layer.image!, Offset.zero, Paint());
+    }
+    if (_selectionClipPath != null) {
+      c.save();
+      c.clipPath(_selectionClipPath!);
+    }
+    if (layer.alphaLock) {
+      c.saveLayer(Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()), Paint());
+      if (layer.image != null) c.drawImage(layer.image!, Offset.zero, Paint());
+    }
+
+    _paintDabStrokeWithSymmetry(c, pts, times);
+
+    if (layer.alphaLock) c.restore();
+    if (_selectionClipPath != null) c.restore();
+
+    final pic = rec.endRecording();
+    final updated = await pic.toImage(w, h);
+    pic.dispose();
+    if (!mounted) return;
+    setState(() {
+      _layers[_activeLayerIdx] = layer.copyMeta()..image = updated;
+    });
+  }
+
+  void _paintDabStrokeWithSymmetry(
+    Canvas canvas,
+    List<Offset> pts,
+    List<double> times,
+  ) {
+    if (pts.isEmpty) return;
+    final copies = GeometryUtils.expandSymmetry(
+      pts.first,
+      _symmetryMode,
+      _canvasSize,
+      radialDivisions: _radialDivisions,
+    ).length;
+    final perCopy = List<List<Offset>>.generate(copies, (_) => <Offset>[]);
+    for (var i = 0; i < pts.length; i++) {
+      final row = GeometryUtils.expandSymmetry(
+        pts[i],
+        _symmetryMode,
+        _canvasSize,
+        radialDivisions: _radialDivisions,
+      );
+      for (var c = 0; c < copies; c++) {
+        perCopy[c].add(row[c]);
+      }
+    }
+    for (var c = 0; c < copies; c++) {
+      BrushEngine.paintDabStroke(
+        canvas: canvas,
+        pts: perCopy[c],
+        brush: _activeBrush,
+        color: _brushColor,
+        brushSize: _activeStrokeSize,
+        opacity: _brushOpacity,
+        isEraser: _isEraserMode,
+        stabilizer: _stabilizer,
+        timestampsMs: times.length == perCopy[c].length ? times : null,
+        seed: _strokeSeed + c * 97,
+      );
+    }
   }
 
   Future<void> _onCanvasTapDown(TapDownDetails d) async {
@@ -520,8 +781,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       return;
     }
     if (_activeTool == StudioTool.transform) {
-      _strokeStart = pt;
-      _pushUndo();
+      _strokeStart = d.localPosition;
+      _transformDragMode = 'move';
       return;
     }
     if (_activeTool == StudioTool.blur) {
@@ -535,6 +796,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     }
 
     _pushUndo();
+    _strokeSeed++;
     _strokeClock
       ..reset()
       ..start();
@@ -542,7 +804,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     _smoothedPt = pt;
     _currentStroke = [pt];
     _currentStrokeTimes = [0.0];
-    _previewPath = _buildPreviewPath();
+    _previewPath = _dabBrushApplies ? null : _buildPreviewPath();
     _previewTick.value++;
   }
 
@@ -591,7 +853,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     }
 
     // Repaint ONLY the active stroke overlay (no full Scaffold rebuild!)
-    _previewPath = _buildPreviewPath();
+    _previewPath = _dabBrushApplies ? null : _buildPreviewPath();
     _previewTick.value++;
   }
 
@@ -603,6 +865,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
     }
     if (_activeTool == StudioTool.transform) {
       _strokeStart = null;
+      _transformDragMode = null;
       return;
     }
     if (_currentStroke.isEmpty) return;
@@ -637,6 +900,30 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
         _strokeStart = null;
         _smoothedPt = null;
       });
+      return;
+    }
+
+    if (_dabBrushApplies) {
+      var pts = List<Offset>.from(_currentStroke);
+      var times = List<double>.from(_currentStrokeTimes);
+      if (_stabilizer.method == StabilizerMethod.after && _stabilizer.constant > 0) {
+        pts = GeometryUtils.smoothStrokeAfter(pts, _stabilizer.constant);
+        if (times.isNotEmpty && pts.length != times.length) {
+          final tMax = times.last;
+          times = List<double>.generate(
+            pts.length,
+            (i) => pts.length > 1 ? (tMax * i) / (pts.length - 1) : 0.0,
+          );
+        }
+      }
+      await _commitDabStrokeToActiveLayer(pts, times);
+      _strokeClock.stop();
+      _previewPath = null;
+      _currentStroke = [];
+      _currentStrokeTimes = [];
+      _strokeStart = null;
+      _smoothedPt = null;
+      _previewTick.value++;
       return;
     }
 
@@ -1261,94 +1548,135 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
             ? const Center(child: CircularProgressIndicator())
             : Stack(
                 children: [
-                  // Main Canvas Stage
+                  // Main Canvas Stage (double-tap outside canvas OR two-finger double-tap fits to screen)
                   Positioned.fill(
-                    child: InteractiveViewer(
-                      transformationController: _viewCtrl,
-                      minScale: 0.2,
-                      maxScale: 10,
-                      panEnabled: _twoFingerNav,
-                      scaleEnabled: _twoFingerNav,
-                      boundaryMargin: const EdgeInsets.all(500),
-                      child: Center(
-                        child: FittedBox(
-                          fit: BoxFit.contain,
-                          child: Listener(
-                            onPointerDown: (e) {
-                              setState(() => _activePointers.add(e.pointer));
-                            },
-                            onPointerUp: (e) {
-                              setState(() => _activePointers.remove(e.pointer));
-                            },
-                            onPointerCancel: (e) {
-                              setState(() => _activePointers.remove(e.pointer));
-                            },
-                            child: GestureDetector(
-                              onTapDown: _twoFingerNav ? null : _onCanvasTapDown,
-                              onTapUp: _twoFingerNav ? null : _onCanvasTapUp,
-                              onTapCancel: _twoFingerNav ? null : _onCanvasTapCancel,
-                              onPanStart: _twoFingerNav ? null : _onCanvasPanStart,
-                              onPanUpdate: _twoFingerNav ? null : _onCanvasPanUpdate,
-                              onPanEnd: _twoFingerNav ? null : _onCanvasPanEnd,
-                              child: Container(
-                                width: _canvasSize.width,
-                                height: _canvasSize.height,
-                                decoration: BoxDecoration(
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: Colors.black.withValues(alpha: 0.14),
-                                      blurRadius: 18,
-                                      offset: const Offset(0, 6),
-                                    ),
-                                  ],
-                                ),
-                                child: Stack(
-                                  clipBehavior: Clip.none,
-                                  children: [
-                                    // Cached layer stack + background + guides (isolated from active stroke!)
-                                    Positioned.fill(
-                                      child: RepaintBoundary(
-                                        child: CustomPaint(
-                                          size: _canvasSize,
-                                          painter: StudioCanvasPainter(
-                                            canvasSize: _canvasSize,
-                                            layers: _layers,
-                                            bgMode: _bgMode,
-                                            zoomDisplay: _zoomDisplay,
-                                            grid: _grid,
-                                            manga: _manga,
-                                            rulerMode: _rulerMode,
-                                            rulerColor: _rulerColor,
-                                            symmetryMode: _symmetryMode,
-                                            symmetryColor: _symmetryColor,
-                                            radialDivisions: _radialDivisions,
-                                            straightAngleRad: _straightAngleRad,
-                                            selectionPath: _selectionDisplayPath,
-                                            marchingPhase: _marchingPhase,
-                                            eyedropperPos: _eyedropperPos,
-                                            eyedropperColor: _eyedropperColor,
-                                          ),
-                                        ),
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.translucent,
+                      onDoubleTap: _animateFitToScreen,
+                      child: InteractiveViewer(
+                        transformationController: _viewCtrl,
+                        minScale: 0.2,
+                        maxScale: 10,
+                        panEnabled: _twoFingerNav,
+                        scaleEnabled: _twoFingerNav,
+                        boundaryMargin: const EdgeInsets.all(500),
+                        child: Center(
+                          child: FittedBox(
+                            fit: BoxFit.contain,
+                            child: Listener(
+                              onPointerDown: (e) {
+                                setState(() => _activePointers.add(e.pointer));
+                                if (_activePointers.length == 2) {
+                                  _twoFingerPeakCount = 2;
+                                  _twoFingerMoved = false;
+                                  _twoFingerStarts[e.pointer] = e.position;
+                                } else if (_activePointers.length == 1) {
+                                  _twoFingerPeakCount = 1;
+                                  _twoFingerStarts.clear();
+                                  _twoFingerStarts[e.pointer] = e.position;
+                                }
+                              },
+                              onPointerMove: (e) {
+                                final start = _twoFingerStarts[e.pointer];
+                                if (start != null && (e.position - start).distance > 18) {
+                                  _twoFingerMoved = true;
+                                }
+                              },
+                              onPointerUp: (e) {
+                                setState(() => _activePointers.remove(e.pointer));
+                                _twoFingerStarts.remove(e.pointer);
+                                if (_activePointers.isEmpty &&
+                                    _twoFingerPeakCount == 2 &&
+                                    !_twoFingerMoved) {
+                                  final now = DateTime.now().millisecondsSinceEpoch;
+                                  if (now - _lastTwoFingerTapMs < 360) {
+                                    _lastTwoFingerTapMs = 0;
+                                    _animateFitToScreen();
+                                  } else {
+                                    _lastTwoFingerTapMs = now;
+                                  }
+                                }
+                              },
+                              onPointerCancel: (e) {
+                                setState(() => _activePointers.remove(e.pointer));
+                                _twoFingerStarts.remove(e.pointer);
+                              },
+                              child: GestureDetector(
+                                onTapDown: _twoFingerNav ? null : _onCanvasTapDown,
+                                onTapUp: _twoFingerNav ? null : _onCanvasTapUp,
+                                onTapCancel: _twoFingerNav ? null : _onCanvasTapCancel,
+                                onPanStart: _twoFingerNav ? null : _onCanvasPanStart,
+                                onPanUpdate: _twoFingerNav ? null : _onCanvasPanUpdate,
+                                onPanEnd: _twoFingerNav ? null : _onCanvasPanEnd,
+                                child: Container(
+                                  width: _canvasSize.width,
+                                  height: _canvasSize.height,
+                                  decoration: BoxDecoration(
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: Colors.black.withValues(alpha: 0.14),
+                                        blurRadius: 18,
+                                        offset: const Offset(0, 6),
                                       ),
-                                    ),
-                                    // Ultra-fast isolated active stroke overlay (never rebuilds UI during drag!)
-                                    Positioned.fill(
-                                      child: IgnorePointer(
+                                    ],
+                                  ),
+                                  child: Stack(
+                                    clipBehavior: Clip.none,
+                                    children: [
+                                      // Cached layer stack + background + guides (isolated from active stroke!)
+                                      Positioned.fill(
                                         child: RepaintBoundary(
                                           child: CustomPaint(
                                             size: _canvasSize,
-                                            painter: _ActiveStrokePainter(
-                                              repaint: _previewTick,
-                                              pathProvider: () => _previewPath,
-                                              paintProvider: _buildActivePaint,
+                                            painter: StudioCanvasPainter(
+                                              canvasSize: _canvasSize,
+                                              layers: _layers,
+                                              bgMode: _bgMode,
+                                              zoomDisplay: _zoomDisplay,
+                                              grid: _grid,
+                                              manga: _manga,
+                                              rulerMode: _rulerMode,
+                                              rulerColor: _rulerColor,
+                                              symmetryMode: _symmetryMode,
+                                              symmetryColor: _symmetryColor,
+                                              radialDivisions: _radialDivisions,
+                                              straightAngleRad: _straightAngleRad,
+                                              selectionPath: _selectionDisplayPath,
+                                              marchingPhase: _marchingPhase,
+                                              eyedropperPos: _eyedropperPos,
+                                              eyedropperColor: _eyedropperColor,
                                             ),
                                           ),
                                         ),
                                       ),
-                                    ),
-                                    if (_pendingText != null)
-                                      _buildPendingTextCanvasOverlay(_pendingText!),
-                                  ],
+                                      // Ultra-fast isolated active stroke overlay (never rebuilds UI during drag!)
+                                      Positioned.fill(
+                                        child: IgnorePointer(
+                                          child: RepaintBoundary(
+                                            child: CustomPaint(
+                                              size: _canvasSize,
+                                              painter: _ActiveStrokePainter(
+                                                repaint: _previewTick,
+                                                pathProvider: () => _previewPath,
+                                                paintProvider: _buildActivePaint,
+                                                customPaintFn: _dabBrushApplies
+                                                    ? (canvas) => _paintDabStrokeWithSymmetry(
+                                                          canvas,
+                                                          _currentStroke,
+                                                          _currentStrokeTimes,
+                                                        )
+                                                    : null,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      if (_activeTool == StudioTool.transform)
+                                        _buildTransformCanvasOverlay(),
+                                      if (_pendingText != null)
+                                        _buildPendingTextCanvasOverlay(_pendingText!),
+                                    ],
+                                  ),
                                 ),
                               ),
                             ),
@@ -1516,12 +1844,12 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                                 ),
                               ),
                               BrushlyTip(
-                                title: 'Save to Photos',
-                                description: 'Exports your finished artwork directly to Android Photos (Pictures/Brushly).',
+                                title: 'Export Artwork',
+                                description: 'Choose PNG, Transparent PNG, or JPEG with quality control and save to Android Photos.',
                                 preferBelow: true,
                                 child: IconButton(
                                   icon: const Icon(Icons.save_alt),
-                                  onPressed: _exportToAndroidPhotos,
+                                  onPressed: _openExportSheet,
                                 ),
                               ),
                             ],
@@ -1587,6 +1915,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
                       children: [
                         if (_pendingText != null) ...[
                           _buildPendingTextToolbar(_pendingText!),
+                          const SizedBox(height: 6),
+                        ] else if (_activeTool == StudioTool.transform) ...[
+                          _buildTransformBar(),
                           const SizedBox(height: 6),
                         ] else if (_activeTool == StudioTool.magicWand && !_uiCollapsed) ...[
                           _buildMagicWandBar(),
@@ -3506,6 +3837,261 @@ class _StudioEditorScreenState extends State<StudioEditorScreen> {
       ),
     );
   }
+
+  Widget _buildTransformCanvasOverlay() {
+    final layer = _activeLayer;
+    final w = _canvasSize.width;
+    final h = _canvasSize.height;
+    final center = Offset(w / 2 + layer.offsetX, h / 2 + layer.offsetY);
+    final handleSize = math.max(36.0, _canvasSize.shortestSide * 0.048);
+    final rotStem = math.max(46.0, _canvasSize.shortestSide * 0.07);
+
+    return Positioned.fill(
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Transform.translate(
+            offset: Offset(layer.offsetX, layer.offsetY),
+            child: Transform.rotate(
+              angle: layer.rotation,
+              child: Transform.scale(
+                scale: layer.scale,
+                child: IgnorePointer(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      border: Border.all(
+                        color: Colors.blueAccent,
+                        width: math.max(2.0, 4.0 / layer.scale),
+                      ),
+                      color: Colors.blueAccent.withValues(alpha: 0.04),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          // Center crosshair marker
+          Positioned(
+            left: center.dx - 12,
+            top: center.dy - 12,
+            child: IgnorePointer(
+              child: Icon(
+                Icons.my_location,
+                size: 24,
+                color: Colors.blueAccent.withValues(alpha: 0.85),
+              ),
+            ),
+          ),
+          // Bottom-right Scale Handle (in transformed screen space)
+          Builder(builder: (_) {
+            final cosA = math.cos(layer.rotation);
+            final sinA = math.sin(layer.rotation);
+            final rx = (w * 0.5) * layer.scale;
+            final ry = (h * 0.5) * layer.scale;
+            final handleCenter = Offset(
+              center.dx + rx * cosA - ry * sinA,
+              center.dy + rx * sinA + ry * cosA,
+            );
+            return Positioned(
+              left: handleCenter.dx - handleSize / 2,
+              top: handleCenter.dy - handleSize / 2,
+              width: handleSize,
+              height: handleSize,
+              child: GestureDetector(
+                onPanStart: (_) {
+                  _transformDragMode = 'scale';
+                  _transformStartScale = layer.scale;
+                  _transformPivotStart = center;
+                  _transformStartDist = math.max(20.0, (handleCenter - center).distance);
+                },
+                onPanUpdate: (d) {
+                  if (_transformDragMode != 'scale' || _transformPivotStart == null) return;
+                  final current = handleCenter + d.delta;
+                  final newDist = (current - _transformPivotStart!).distance;
+                  setState(() {
+                    layer.scale = (_transformStartScale * (newDist / _transformStartDist))
+                        .clamp(0.15, 4.0)
+                        .toDouble();
+                  });
+                },
+                onPanEnd: (_) => _transformDragMode = null,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Colors.blueAccent,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 3),
+                    boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)],
+                  ),
+                  child: Icon(Icons.open_in_full, color: Colors.white, size: handleSize * 0.5),
+                ),
+              ),
+            );
+          }),
+          // Top Rotate Handle
+          Builder(builder: (_) {
+            final cosA = math.cos(layer.rotation);
+            final sinA = math.sin(layer.rotation);
+            final localY = -(h * 0.5 * layer.scale + rotStem);
+            final rotCenter = Offset(
+              center.dx - localY * sinA,
+              center.dy + localY * cosA,
+            );
+            return Positioned(
+              left: rotCenter.dx - handleSize / 2,
+              top: rotCenter.dy - handleSize / 2,
+              width: handleSize,
+              height: handleSize,
+              child: GestureDetector(
+                onPanStart: (_) {
+                  _transformDragMode = 'rotate';
+                  _transformStartRot = layer.rotation;
+                  _transformPivotStart = center;
+                  _transformStartAngle = math.atan2(
+                    rotCenter.dy - center.dy,
+                    rotCenter.dx - center.dx,
+                  );
+                },
+                onPanUpdate: (d) {
+                  if (_transformDragMode != 'rotate' || _transformPivotStart == null) return;
+                  final cur = rotCenter + d.delta;
+                  final ang = math.atan2(cur.dy - center.dy, cur.dx - center.dx);
+                  var next = _transformStartRot + (ang - _transformStartAngle);
+                  while (next > math.pi) {
+                    next -= math.pi * 2;
+                  }
+                  while (next < -math.pi) {
+                    next += math.pi * 2;
+                  }
+                  // Magnetic snap near 0°, ±90°, ±180°
+                  for (final snap in const [0.0, math.pi / 2, -math.pi / 2, math.pi, -math.pi]) {
+                    if ((next - snap).abs() < 0.06) {
+                      next = snap;
+                      break;
+                    }
+                  }
+                  setState(() => layer.rotation = next);
+                },
+                onPanEnd: (_) => _transformDragMode = null,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: Colors.indigoAccent,
+                    shape: BoxShape.circle,
+                    border: Border.all(color: Colors.white, width: 3),
+                    boxShadow: const [BoxShadow(color: Colors.black26, blurRadius: 4)],
+                  ),
+                  child: Icon(Icons.rotate_right, color: Colors.white, size: handleSize * 0.55),
+                ),
+              ),
+            );
+          }),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTransformBar() {
+    final scheme = Theme.of(context).colorScheme;
+    final layer = _activeLayer;
+    final deg = (layer.rotation * 180 / math.pi).round();
+    return Material(
+      color: scheme.surface.withValues(alpha: 0.96),
+      elevation: 4,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                BrushlyTip(
+                  title: 'Flip Horizontal',
+                  description: 'Mirrors the active layer left-to-right.',
+                  child: IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.flip, size: 20),
+                    onPressed: () => _flipActiveLayerTransform(horizontal: true),
+                  ),
+                ),
+                BrushlyTip(
+                  title: 'Flip Vertical',
+                  description: 'Mirrors the active layer top-to-bottom.',
+                  child: IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const RotatedBox(
+                      quarterTurns: 1,
+                      child: Icon(Icons.flip, size: 20),
+                    ),
+                    onPressed: () => _flipActiveLayerTransform(horizontal: false),
+                  ),
+                ),
+                BrushlyTip(
+                  title: 'Reset Transform',
+                  description: 'Resets position, scale, and rotation back to default.',
+                  child: IconButton(
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.restart_alt, size: 20),
+                    onPressed: () => setState(() {
+                      layer
+                        ..offsetX = 0
+                        ..offsetY = 0
+                        ..scale = 1.0
+                        ..rotation = 0.0;
+                    }),
+                  ),
+                ),
+                const Spacer(),
+                TextButton(
+                  onPressed: _cancelLayerTransform,
+                  child: const Text('Cancel'),
+                ),
+                const SizedBox(width: 4),
+                FilledButton(
+                  onPressed: _applyLayerTransform,
+                  child: const Text('Apply'),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                SizedBox(
+                  width: 52,
+                  child: Text(
+                    '${(layer.scale * 100).round()}%',
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                Expanded(
+                  child: Slider(
+                    min: 0.2,
+                    max: 3.0,
+                    value: layer.scale.clamp(0.2, 3.0).toDouble(),
+                    onChanged: (v) => setState(() => layer.scale = v),
+                  ),
+                ),
+                SizedBox(
+                  width: 42,
+                  child: Text(
+                    '$deg°',
+                    textAlign: TextAlign.end,
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                  ),
+                ),
+                Expanded(
+                  child: Slider(
+                    min: -math.pi,
+                    max: math.pi,
+                    value: layer.rotation.clamp(-math.pi, math.pi).toDouble(),
+                    onChanged: (v) => setState(() => layer.rotation = v),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 }
 
 class _LoupeGridPainter extends CustomPainter {
@@ -3578,13 +4164,23 @@ class _ActiveStrokePainter extends CustomPainter {
     required Listenable repaint,
     required this.pathProvider,
     required this.paintProvider,
+    this.customPaintFn,
   }) : super(repaint: repaint);
 
   final Path? Function() pathProvider;
   final Paint Function() paintProvider;
+  final void Function(Canvas canvas)? customPaintFn;
 
   @override
   void paint(Canvas canvas, Size size) {
+    final fn = customPaintFn;
+    if (fn != null) {
+      canvas.save();
+      canvas.clipRect(Offset.zero & size);
+      fn(canvas);
+      canvas.restore();
+      return;
+    }
     final path = pathProvider();
     if (path == null) return;
     final p = paintProvider();

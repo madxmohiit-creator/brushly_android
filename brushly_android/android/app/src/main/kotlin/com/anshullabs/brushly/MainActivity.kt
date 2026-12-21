@@ -1,12 +1,17 @@
 package com.anshullabs.brushly
 
 import android.content.ContentValues
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 
@@ -23,6 +28,7 @@ class MainActivity : FlutterActivity() {
                         val bytes = call.argument<ByteArray>("bytes")
                         val fileName = call.argument<String>("fileName") ?: "Brushly_${System.currentTimeMillis()}.png"
                         val mimeType = call.argument<String>("mimeType") ?: "image/png"
+                        val jpegQuality = (call.argument<Int>("jpegQuality") ?: 90).coerceIn(1, 100)
 
                         if (bytes == null || bytes.isEmpty()) {
                             result.error("INVALID_ARGS", "Image bytes cannot be empty.", null)
@@ -30,7 +36,12 @@ class MainActivity : FlutterActivity() {
                         }
 
                         try {
-                            val savedUri = saveToPhotosFolder(bytes, fileName, mimeType)
+                            val outputBytes = if (mimeType == "image/jpeg") {
+                                encodePngAsJpeg(bytes, jpegQuality)
+                            } else {
+                                bytes
+                            }
+                            val savedUri = saveToPhotosFolder(outputBytes, fileName, mimeType)
                             result.success(savedUri)
                         } catch (e: Exception) {
                             result.error("SAVE_FAILED", e.localizedMessage ?: "Failed to save image.", null)
@@ -40,6 +51,20 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun encodePngAsJpeg(pngBytes: ByteArray, quality: Int): ByteArray {
+        val decoded = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
+            ?: throw IllegalStateException("Unable to decode artwork for JPEG export.")
+        val flattened = Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(flattened)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(decoded, 0f, 0f, null)
+        decoded.recycle()
+        val out = ByteArrayOutputStream()
+        flattened.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        flattened.recycle()
+        return out.toByteArray()
     }
 
     private fun saveToPhotosFolder(bytes: ByteArray, fileName: String, mimeType: String): String {
