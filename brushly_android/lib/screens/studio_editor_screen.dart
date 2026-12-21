@@ -379,6 +379,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.9),
       builder: (_) => ExportSheet(
         canvasWidth: _canvasSize.width.round(),
         canvasHeight: _canvasSize.height.round(),
@@ -1020,27 +1021,74 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     _previewTick.value++;
   }
 
+  Path _expandShapeSymmetry(Path base) {
+    if (_symmetryMode == SymmetryMode.off ||
+        _symmetryMode == SymmetryMode.perspective ||
+        _symmetryMode == SymmetryMode.isometric) {
+      return base;
+    }
+    final w = _canvasSize.width;
+    final h = _canvasSize.height;
+    final cx = w * 0.5;
+    final cy = h * 0.5;
+    final combined = Path()..addPath(base, Offset.zero);
+
+    if (_symmetryMode == SymmetryMode.vertical) {
+      final m = Matrix4.identity()
+        ..translateByDouble(w, 0.0, 0.0, 1.0)
+        ..scaleByDouble(-1.0, 1.0, 1.0, 1.0);
+      combined.addPath(base.transform(m.storage), Offset.zero);
+    } else if (_symmetryMode == SymmetryMode.quad) {
+      final mx = Matrix4.identity()
+        ..translateByDouble(w, 0.0, 0.0, 1.0)
+        ..scaleByDouble(-1.0, 1.0, 1.0, 1.0);
+      final my = Matrix4.identity()
+        ..translateByDouble(0.0, h, 0.0, 1.0)
+        ..scaleByDouble(1.0, -1.0, 1.0, 1.0);
+      final mxy = Matrix4.identity()
+        ..translateByDouble(w, h, 0.0, 1.0)
+        ..scaleByDouble(-1.0, -1.0, 1.0, 1.0);
+      combined
+        ..addPath(base.transform(mx.storage), Offset.zero)
+        ..addPath(base.transform(my.storage), Offset.zero)
+        ..addPath(base.transform(mxy.storage), Offset.zero);
+    } else if (_symmetryMode == SymmetryMode.kaleidoscope) {
+      final n = _radialDivisions.clamp(3, 16).toInt();
+      for (var i = 1; i < n; i++) {
+        final angle = (2.0 * math.pi * i) / n;
+        final mr = Matrix4.identity()
+          ..translateByDouble(cx, cy, 0.0, 1.0)
+          ..rotateZ(angle)
+          ..translateByDouble(-cx, -cy, 0.0, 1.0);
+        combined.addPath(base.transform(mr.storage), Offset.zero);
+      }
+    }
+    return combined;
+  }
+
   Path _buildPreviewPath() {
     if (_currentStroke.isEmpty) return Path();
     if (_shapeApplies && _strokeStart != null) {
-      return GeometryUtils.buildShapePath(
+      final base = GeometryUtils.buildShapePath(
         _shapeMode,
         _strokeStart!,
         _currentStroke.last,
         cornerRadius: _smartShape.cornerRadius,
       );
+      return _expandShapeSymmetry(base);
     }
     return _buildSymmetryStrokePath(_currentStroke, timestampsMs: _currentStrokeTimes);
   }
 
   Path _buildFinalStrokePath() {
     if (_shapeApplies && _strokeStart != null && _currentStroke.isNotEmpty) {
-      return GeometryUtils.buildShapePath(
+      final base = GeometryUtils.buildShapePath(
         _shapeMode,
         _strokeStart!,
         _currentStroke.last,
         cornerRadius: _smartShape.cornerRadius,
       );
+      return _expandShapeSymmetry(base);
     }
     var pts = _currentStroke;
     List<double>? times = _currentStrokeTimes;
@@ -1057,7 +1105,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     }
     if (_smartShape.enabled && _activeTool == StudioTool.brush && !_taperApplies) {
       final smart = GeometryUtils.recognizeSmartShape(pts, _smartShape.tolerance);
-      if (smart != null) return smart;
+      if (smart != null) return _expandShapeSymmetry(smart);
     }
     return _buildSymmetryStrokePath(pts, timestampsMs: times);
   }
@@ -3019,16 +3067,20 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       };
 
   void _openToolPicker() {
+    final media = MediaQuery.sizeOf(context);
+    final cols = media.width > media.height && media.width >= 560 ? 5 : 3;
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: media.height * 0.88),
       builder: (_) => SafeArea(
         child: GridView.count(
           shrinkWrap: true,
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-          crossAxisCount: 3,
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+          crossAxisCount: cols,
           mainAxisSpacing: 8,
           crossAxisSpacing: 8,
-          childAspectRatio: 1.5,
+          childAspectRatio: cols == 5 ? 2.1 : 1.5,
           children: StudioTool.values.map((tool) {
             final selected = tool == _activeTool;
             return BrushlyTip(
@@ -3077,6 +3129,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.9),
       builder: (_) => ColorPickerSheet(
         initialColor: _brushColor,
         palette: _palette,
@@ -3286,6 +3339,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.88),
       builder: (_) => StatefulBuilder(
         builder: (ctx, setS) => SafeArea(
           child: SingleChildScrollView(
@@ -3414,9 +3468,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   void _openSelectionMenu() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.88),
       builder: (_) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
           child: Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -3487,6 +3543,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.88),
       builder: (_) => StatefulBuilder(
         builder: (ctx, setS) => SafeArea(
           child: SingleChildScrollView(
@@ -3767,10 +3824,12 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   void _openRulerSheet() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.88),
       builder: (_) => StatefulBuilder(
         builder: (ctx, setS) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -3779,6 +3838,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                 const SizedBox(height: 6),
                 Wrap(
                   spacing: 6,
+                  runSpacing: 6,
                   children: RulerMode.values.map((m) {
                     return ChoiceChip(
                       label: Text(m.label),
@@ -3812,6 +3872,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                 const SizedBox(height: 6),
                 Wrap(
                   spacing: 6,
+                  runSpacing: 6,
                   children: SymmetryMode.values.map((m) {
                     return ChoiceChip(
                       label: Text(m.label),
@@ -3861,9 +3922,13 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
             if (tab == 'History') return _recentMaterials.contains(p.id);
             return true;
           }).toList();
+          final media = MediaQuery.sizeOf(ctx);
+          final isLandscape = media.width > media.height;
           return DraggableScrollableSheet(
             expand: false,
-            initialChildSize: 0.65,
+            initialChildSize: isLandscape ? 0.85 : 0.65,
+            minChildSize: 0.45,
+            maxChildSize: 0.92,
             builder: (_, ctrl) => Padding(
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
               child: Column(
@@ -4002,10 +4067,12 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   void _openFilterModal() {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.88),
       builder: (_) => StatefulBuilder(
         builder: (ctx, setS) => SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -4014,20 +4081,21 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                 _fxRow('Contrast', _filters.contrast, 0.2, 2.5, (v) => setS(() => _filters.contrast = v)),
                 _fxRow('Saturation', _filters.saturation, 0, 2.5, (v) => setS(() => _filters.saturation = v)),
                 _fxRow('Blur', _filters.blur, 0, 20, (v) => setS(() => _filters.blur = v)),
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     FilterChip(
                       label: const Text('Grayscale'),
                       selected: _filters.grayscale,
                       onSelected: (v) => setS(() => _filters.grayscale = v),
                     ),
-                    const SizedBox(width: 8),
                     FilterChip(
                       label: const Text('Invert'),
                       selected: _filters.invert,
                       onSelected: (v) => setS(() => _filters.invert = v),
                     ),
-                    const Spacer(),
                     TextButton(
                       onPressed: () => setS(() => _filters.reset()),
                       child: const Text('Reset'),
@@ -4068,6 +4136,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.9),
       builder: (_) => FontPickerSheet(
         selectedFamily: selectedFamily,
         selectedIsGoogleFont: selectedIsGoogleFont,
@@ -4445,30 +4514,32 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
           title: const Text('Magic Wand Settings'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  Text('Tolerance: $tol'),
-                  Expanded(
-                    child: Slider(
-                      min: 2,
-                      max: 90,
-                      value: tol.toDouble(),
-                      onChanged: (v) => setS(() => tol = v.round()),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Text('Tolerance: $tol'),
+                    Expanded(
+                      child: Slider(
+                        min: 2,
+                        max: 90,
+                        value: tol.toDouble(),
+                        onChanged: (v) => setS(() => tol = v.round()),
+                      ),
                     ),
-                  ),
-                ],
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Gap Recognition'),
-                subtitle: const Text('Closes small gaps in lineart edges'),
-                value: gap,
-                onChanged: (v) => setS(() => gap = v),
-              ),
-            ],
+                  ],
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Gap Recognition'),
+                  subtitle: const Text('Closes small gaps in lineart edges'),
+                  value: gap,
+                  onChanged: (v) => setS(() => gap = v),
+                ),
+              ],
+            ),
           ),
           actions: [
             TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
@@ -4652,14 +4723,16 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setS) => AlertDialog(
           title: const Text('Manga Frame Divider'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text('Rows: $rows'),
-              Slider(min: 1, max: 4, divisions: 3, value: rows.toDouble(), onChanged: (v) => setS(() => rows = v.round())),
-              Text('Columns: $cols'),
-              Slider(min: 1, max: 4, divisions: 3, value: cols.toDouble(), onChanged: (v) => setS(() => cols = v.round())),
-            ],
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('Rows: $rows'),
+                Slider(min: 1, max: 4, divisions: 3, value: rows.toDouble(), onChanged: (v) => setS(() => rows = v.round())),
+                Text('Columns: $cols'),
+                Slider(min: 1, max: 4, divisions: 3, value: cols.toDouble(), onChanged: (v) => setS(() => cols = v.round())),
+              ],
+            ),
           ),
           actions: [
             TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('Cancel')),
