@@ -1844,7 +1844,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       ),
       textDirection: TextDirection.ltr,
       textAlign: TextAlign.center,
-    )..layout(maxWidth: w * 0.9);
+    )..layout(maxWidth: w * 0.96);
     c.save();
     c.translate(overlay.position.dx, overlay.position.dy);
     c.rotate(overlay.rotation);
@@ -3148,10 +3148,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
+      constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.94),
       builder: (_) => BrushLibrarySheet(
         brushes: _brushes,
         activeBrush: _activeBrush,
         brushColor: _brushColor,
+        brushSize: _brushSize,
+        brushOpacity: _brushOpacity,
+        onSizeChanged: (v) => setState(() => _brushSize = v),
+        onOpacityChanged: (v) => setState(() => _brushOpacity = v),
         onSelectBrush: (b) {
           setState(() {
             _activeBrush = b;
@@ -4146,9 +4151,22 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     );
   }
 
+  double get _textCanvasBase =>
+      math.max(100.0, math.min(_canvasSize.width, _canvasSize.height));
+
+  double _textSizeFromPercent(double pct) =>
+      (_textCanvasBase * (pct.clamp(1.0, 100.0).toDouble() / 100.0))
+          .clamp(8.0, 4096.0)
+          .toDouble();
+
+  double _textPercentFromSize(double px) =>
+      ((px / _textCanvasBase) * 100.0).clamp(1.0, 100.0).toDouble();
+
   void _openTextModal() {
     final ctrl = TextEditingController(text: _pendingText?.text ?? '');
-    var size = _pendingText?.fontSize ?? 56.0;
+    var sizePct = _pendingText != null
+        ? _textPercentFromSize(_pendingText!.fontSize)
+        : 12.0;
     var bold = _pendingText?.bold ?? true;
     var fontFamily = _pendingText?.fontFamily ?? 'Poppins';
     var isGoogleFont = _pendingText?.isGoogleFont ?? false;
@@ -4207,13 +4225,31 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                   const SizedBox(height: 8),
                   Row(
                     children: [
-                      Text('Size ${size.round()}'),
+                      SizedBox(
+                        width: 72,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Size ${sizePct.round()}%',
+                              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                            ),
+                            Text(
+                              '${_textSizeFromPercent(sizePct).round()} px',
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
                       Expanded(
                         child: Slider(
-                          min: 16,
-                          max: 180,
-                          value: size.clamp(16.0, 180.0).toDouble(),
-                          onChanged: (v) => setS(() => size = v),
+                          min: 1,
+                          max: 100,
+                          value: sizePct.clamp(1.0, 100.0).toDouble(),
+                          onChanged: (v) => setS(() => sizePct = v),
                         ),
                       ),
                     ],
@@ -4238,7 +4274,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                     _pendingText = PendingTextOverlay(
                       text: text,
                       position: Offset(_canvasSize.width / 2, _canvasSize.height / 2),
-                      fontSize: size,
+                      fontSize: _textSizeFromPercent(sizePct),
                       bold: bold,
                       color: _brushColor,
                       fontFamily: fontFamily,
@@ -4270,9 +4306,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       ),
       textDirection: TextDirection.ltr,
       textAlign: TextAlign.center,
-    )..layout(maxWidth: _canvasSize.width * 0.9);
-    final boxW = math.max(80.0, tp.width + 36);
-    final boxH = math.max(48.0, tp.height + 24);
+    )..layout(maxWidth: _canvasSize.width * 0.96);
+    final pad = math.max(18.0, _textCanvasBase * 0.025).clamp(18.0, 64.0).toDouble();
+    final borderW = math.max(2.0, _textCanvasBase * 0.0028).clamp(2.0, 9.0).toDouble();
+    final boxW = math.max(80.0, tp.width + pad * 2);
+    final boxH = math.max(48.0, tp.height + pad * 1.4);
 
     return Positioned(
       left: overlay.position.dx - boxW / 2,
@@ -4296,8 +4334,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
             child: Container(
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                border: Border.all(color: Colors.blueAccent, width: 3),
-                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.blueAccent, width: borderW),
+                borderRadius: BorderRadius.circular(math.max(10.0, borderW * 4)),
                 color: Colors.blueAccent.withValues(alpha: 0.06),
               ),
               child: Text(
@@ -4314,16 +4352,81 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
 
   Widget _buildPendingTextToolbar(PendingTextOverlay overlay) {
     final scheme = Theme.of(context).colorScheme;
+    final media = MediaQuery.sizeOf(context);
+    final isLandscape = media.width > media.height && media.width >= 560;
     final currentOpt = BrushlyFonts.findByFamily(
       overlay.fontFamily,
       isGoogleFont: overlay.isGoogleFont,
     );
+    final sizePct = _textPercentFromSize(overlay.fontSize);
+    final deg = (overlay.rotation * 180 / math.pi).round();
+    final sliderTheme = SliderTheme.of(context).copyWith(
+      trackHeight: 3,
+      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7.5),
+      overlayShape: const RoundSliderOverlayShape(overlayRadius: 15),
+    );
+
+    final sizeRow = Row(
+      children: [
+        SizedBox(
+          width: 62,
+          child: Text(
+            'Sz ${sizePct.round()}%',
+            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+          ),
+        ),
+        Expanded(
+          child: SliderTheme(
+            data: sliderTheme,
+            child: Slider(
+              min: 1,
+              max: 100,
+              value: sizePct,
+              onChanged: (v) => setState(() => overlay.fontSize = _textSizeFromPercent(v)),
+            ),
+          ),
+        ),
+      ],
+    );
+
+    final rotateRow = Row(
+      children: [
+        SizedBox(
+          width: 48,
+          child: Text(
+            '$deg°',
+            style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700),
+          ),
+        ),
+        Expanded(
+          child: SliderTheme(
+            data: sliderTheme,
+            child: Slider(
+              min: -math.pi,
+              max: math.pi,
+              value: overlay.rotation.clamp(-math.pi, math.pi).toDouble(),
+              onChanged: (v) => setState(() => overlay.rotation = v),
+            ),
+          ),
+        ),
+        if (deg != 0)
+          IconButton(
+            tooltip: 'Reset rotation',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints.tightFor(width: 28, height: 28),
+            icon: const Icon(Icons.rotate_90_degrees_ccw, size: 16),
+            onPressed: () => setState(() => overlay.rotation = 0),
+          ),
+      ],
+    );
+
     return Material(
       color: scheme.surface.withValues(alpha: 0.96),
       elevation: 4,
       borderRadius: BorderRadius.circular(20),
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        padding: EdgeInsets.symmetric(horizontal: 12, vertical: isLandscape ? 6 : 8),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -4390,34 +4493,18 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                 ),
               ],
             ),
-            Row(
-              children: [
-                SizedBox(
-                  width: 48,
-                  child: Text('Sz ${overlay.fontSize.round()}', style: const TextStyle(fontSize: 11)),
-                ),
-                Expanded(
-                  child: Slider(
-                    min: 16,
-                    max: 180,
-                    value: overlay.fontSize.clamp(16.0, 180.0).toDouble(),
-                    onChanged: (v) => setState(() => overlay.fontSize = v),
-                  ),
-                ),
-                SizedBox(
-                  width: 48,
-                  child: Text('${(overlay.rotation * 180 / math.pi).round()}°', style: const TextStyle(fontSize: 11)),
-                ),
-                Expanded(
-                  child: Slider(
-                    min: -math.pi,
-                    max: math.pi,
-                    value: overlay.rotation.clamp(-math.pi, math.pi).toDouble(),
-                    onChanged: (v) => setState(() => overlay.rotation = v),
-                  ),
-                ),
-              ],
-            ),
+            if (isLandscape)
+              Row(
+                children: [
+                  Expanded(child: sizeRow),
+                  const SizedBox(width: 10),
+                  Expanded(child: rotateRow),
+                ],
+              )
+            else ...[
+              sizeRow,
+              rotateRow,
+            ],
           ],
         ),
       ),
