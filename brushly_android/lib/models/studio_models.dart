@@ -9,6 +9,7 @@ enum StudioTool {
   eraser('Eraser'),
   smudge('Smudge'),
   blur('Blur'),
+  liquify('Liquify'),
   bucket('Bucket'),
   text('Text'),
   frameDivider('Frame Divider'),
@@ -18,6 +19,77 @@ enum StudioTool {
   const StudioTool(this.label);
   final String label;
 }
+
+enum LiquifyMode {
+  push('Push'),
+  pinch('Pinch'),
+  bloat('Bloat'),
+  twirl('Twirl');
+
+  const LiquifyMode(this.label);
+  final String label;
+}
+
+enum BucketMode {
+  fill('Fill'),
+  linearGrad('Linear'),
+  radialGrad('Radial');
+
+  const BucketMode(this.label);
+  final String label;
+}
+
+class GradientMapPreset {
+  const GradientMapPreset({
+    required this.id,
+    required this.name,
+    required this.stops,
+  });
+
+  final String id;
+  final String name;
+  /// Ordered ARGB stops from shadows (index 0) to highlights (last index).
+  final List<int> stops;
+}
+
+const List<GradientMapPreset> kGradientMapPresets = [
+  GradientMapPreset(id: 'none', name: 'None', stops: []),
+  GradientMapPreset(
+    id: 'sunset',
+    name: 'Sunset',
+    stops: [0xFF1B1464, 0xFF8E24AA, 0xFFFF5252, 0xFFFFB74D, 0xFFFFF8E1],
+  ),
+  GradientMapPreset(
+    id: 'sepia',
+    name: 'Sepia',
+    stops: [0xFF21160F, 0xFF6B442A, 0xFFB0845D, 0xFFE5CAA8, 0xFFFFF6E5],
+  ),
+  GradientMapPreset(
+    id: 'cyberpunk',
+    name: 'Neon',
+    stops: [0xFF0A0826, 0xFF3F1D85, 0xFFFF1E8E, 0xFF00E5FF, 0xFFEAFBFF],
+  ),
+  GradientMapPreset(
+    id: 'ocean',
+    name: 'Abyss',
+    stops: [0xFF041421, 0xFF0D4768, 0xFF1A8D9A, 0xFF6CD4C5, 0xFFE8FCF8],
+  ),
+  GradientMapPreset(
+    id: 'noir_gold',
+    name: 'Noir Gold',
+    stops: [0xFF0D0D10, 0xFF352F26, 0xFF9C7B3B, 0xFFE5C15D, 0xFFFFF7D6],
+  ),
+  GradientMapPreset(
+    id: 'forest',
+    name: 'Moss',
+    stops: [0xFF0E1D14, 0xFF244A32, 0xFF53864E, 0xFFAEC874, 0xFFF4F8DF],
+  ),
+  GradientMapPreset(
+    id: 'manga_red',
+    name: 'Crimson',
+    stops: [0xFF12080A, 0xFF5C111E, 0xFFC62839, 0xFFF28B82, 0xFFFFF2F2],
+  ),
+];
 
 enum ShapeToolMode {
   off('OFF'),
@@ -278,6 +350,9 @@ class StabilizerSettings {
     this.fadeStart = 40,
     this.fadeEnd = 40,
     this.fadeShape = FadeShape.rounded,
+    this.stylusPressure = true,
+    this.stylusOpacity = true,
+    this.stylusTilt = true,
   });
 
   bool applyToBrush;
@@ -293,6 +368,9 @@ class StabilizerSettings {
   int fadeStart;
   int fadeEnd;
   FadeShape fadeShape;
+  bool stylusPressure;
+  bool stylusOpacity;
+  bool stylusTilt;
 }
 
 class GridSettings {
@@ -346,25 +424,34 @@ class FilterSettings {
     this.brightness = 0,
     this.contrast = 1,
     this.saturation = 1,
+    this.hueShift = 0,
     this.blur = 0,
     this.grayscale = false,
     this.invert = false,
+    this.gradientMapId = 'none',
+    this.gradientMapStrength = 1.0,
   });
 
   double brightness; // -100..100
   double contrast; // 0.2..2.5
   double saturation; // 0..2.5
+  double hueShift; // -180..180 degrees
   double blur; // 0..24
   bool grayscale;
   bool invert;
+  String gradientMapId;
+  double gradientMapStrength; // 0..1
 
   void reset() {
     brightness = 0;
     contrast = 1;
     saturation = 1;
+    hueShift = 0;
     blur = 0;
     grayscale = false;
     invert = false;
+    gradientMapId = 'none';
+    gradientMapStrength = 1.0;
   }
 }
 
@@ -429,6 +516,8 @@ class StudioLayer {
     this.blendModeId = 'normal',
     this.clippingMask = false,
     this.alphaLock = false,
+    this.locked = false,
+    this.isReference = false,
     this.image,
     this.offsetX = 0,
     this.offsetY = 0,
@@ -443,6 +532,8 @@ class StudioLayer {
   String blendModeId;
   bool clippingMask;
   bool alphaLock;
+  bool locked;
+  bool isReference;
   ui.Image? image;
   double offsetX;
   double offsetY;
@@ -457,6 +548,8 @@ class StudioLayer {
         blendModeId: blendModeId,
         clippingMask: clippingMask,
         alphaLock: alphaLock,
+        locked: locked,
+        isReference: isReference,
         image: image,
         offsetX: offsetX,
         offsetY: offsetY,

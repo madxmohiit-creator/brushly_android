@@ -1,0 +1,211 @@
+name: Build & Release Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "Release tag (leave blank to use v<version> from pubspec.yaml, e.g. v1.0.0)"
+        required: false
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        required: false
+        type: boolean
+        default: false
+      release_notes:
+        description: "Optional extra release notes shown at the top of the release"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build Split APKs & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version tag
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+          PUBSPEC_RAW=$(grep -E '^version:[[:space:]]*' pubspec.yaml | head -n1 | sed -E 's/^version:[[:space:]]*//; s/[[:space:]]+$//')
+          PUBSPEC_NAME="${PUBSPEC_RAW%%+*}"
+          PUBSPEC_CODE="${PUBSPEC_RAW#*+}"
+          if [[ "$PUBSPEC_CODE" == "$PUBSPEC_RAW" ]]; then
+            PUBSPEC_CODE="1"
+          fi
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="v${PUBSPEC_NAME}"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${PUBSPEC_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${PUBSPEC_CODE}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${TAG} (pubspec ${PUBSPEC_NAME}+${PUBSPEC_CODE})"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Show Flutter & Dart versions
+        run: flutter --version
+
+      - name: Configure optional release signing keystore
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEY_ALIAS" && -n "$ANDROID_STORE_PASSWORD" && -n "$ANDROID_KEY_PASSWORD" ]]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/upload-keystore.jks
+            {
+              echo "storePassword=${ANDROID_STORE_PASSWORD}"
+              echo "keyPassword=${ANDROID_KEY_PASSWORD}"
+              echo "keyAlias=${ANDROID_KEY_ALIAS}"
+              echo "storeFile=upload-keystore.jks"
+            } > android/key.properties
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore configured from GitHub Secrets."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Release signing secrets not set (ANDROID_KEYSTORE_BASE64, ANDROID_KEY_ALIAS, ANDROID_STORE_PASSWORD, ANDROID_KEY_PASSWORD). Falling back to debug signing config in build.gradle.kts."
+          fi
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        run: flutter analyze --no-fatal-infos
+
+      - name: Build obfuscated split-per-ABI release APKs
+        run: |
+          set -euo pipefail
+          mkdir -p build/app/outputs/symbols
+          # Note: Flutter supports android-arm (armeabi-v7a), android-arm64 (arm64-v8a),
+          # and android-x64 (x86_64) for release APKs. 32-bit x86 release compilation
+          # is no longer supported by Flutter.
+          flutter build apk \
+            --release \
+            --split-per-abi \
+            --target-platform android-arm,android-arm64,android-x64 \
+            --obfuscate \
+            --split-debug-info=build/app/outputs/symbols \
+            --no-pub
+
+      - name: Package release APKs, source archives & checksums
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          APK_DIR="build/app/outputs/flutter-apk"
+          cp "${APK_DIR}/app-arm64-v8a-release.apk"   "release-assets/Brushly-${TAG}-arm64-v8a.apk"
+          cp "${APK_DIR}/app-armeabi-v7a-release.apk" "release-assets/Brushly-${TAG}-armeabi-v7a.apk"
+          cp "${APK_DIR}/app-x86_64-release.apk"      "release-assets/Brushly-${TAG}-x86_64.apk"
+
+          # Package clean tracked source code (excludes build output, .dart_tool, and any secrets).
+          git archive --format=zip    --prefix="Brushly-${TAG}/" -o "release-assets/Brushly-${TAG}-source.zip"    HEAD
+          git archive --format=tar.gz --prefix="Brushly-${TAG}/" -o "release-assets/Brushly-${TAG}-source.tar.gz" HEAD
+
+          # Generate SHA-256 verification checksums for every attached release asset.
+          (
+            cd release-assets
+            sha256sum Brushly-*.apk Brushly-*-source.* > SHA256SUMS.txt
+          )
+
+          echo "Prepared release assets:"
+          ls -lh release-assets
+
+      - name: Save private obfuscation symbols & R8 mapping (NOT published publicly)
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-symbols-${{ steps.version.outputs.tag }}
+          retention-days: 90
+          if-no-files-found: warn
+          path: |
+            build/app/outputs/symbols/**
+            build/app/outputs/mapping/release/mapping.txt
+
+      - name: Build release notes body
+        id: notes
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          EXTRA_NOTES: ${{ inputs.release_notes }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          set -euo pipefail
+          {
+            if [[ -n "$EXTRA_NOTES" ]]; then
+              echo "$EXTRA_NOTES"
+              echo ""
+            fi
+            echo "### Downloads"
+            echo "- \`Brushly-${TAG}-arm64-v8a.apk\` — Modern 64-bit Android phones & tablets (recommended)"
+            echo "- \`Brushly-${TAG}-armeabi-v7a.apk\` — Older 32-bit ARM Android devices"
+            echo "- \`Brushly-${TAG}-x86_64.apk\` — 64-bit Android emulators / ChromeOS / x86_64 devices"
+            echo "- \`Brushly-${TAG}-source.zip\` / \`.tar.gz\` — Full tracked source code"
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums for all release files"
+            echo ""
+            echo "### Build Hardening"
+            echo "- Release mode (\`isDebuggable = false\`), R8 code minification & resource shrinking enabled"
+            echo "- Dart AOT obfuscation enabled (\`--obfuscate --split-debug-info\`; symbols stored privately in Actions artifacts)"
+            echo "- Note: 32-bit \`x86\` release APKs are no longer supported by Flutter."
+            if [[ "$SIGNED" != "true" ]]; then
+              echo ""
+              echo "> **Note:** This build used fallback debug signing because release keystore secrets are not yet configured."
+            fi
+          } > release-notes.md
+
+      - name: Create GitHub Release & attach artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Brushly ${{ steps.version.outputs.tag }}
+          body_path: release-notes.md
+          prerelease: ${{ inputs.prerelease }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/Brushly-${{ steps.version.outputs.tag }}-arm64-v8a.apk
+            release-assets/Brushly-${{ steps.version.outputs.tag }}-armeabi-v7a.apk
+            release-assets/Brushly-${{ steps.version.outputs.tag }}-x86_64.apk
+            release-assets/Brushly-${{ steps.version.outputs.tag }}-source.zip
+            release-assets/Brushly-${{ steps.version.outputs.tag }}-source.tar.gz
+            release-assets/SHA256SUMS.txt
+
+      - name: Clean up temporary signing files
+        if: always()
+        run: |
+          rm -f android/app/upload-keystore.jks android/key.properties

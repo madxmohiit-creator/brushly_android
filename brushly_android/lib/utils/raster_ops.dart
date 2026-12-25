@@ -832,4 +832,285 @@ class RasterOps {
     }
     return (rgba: data.buffer.asUint8List(), width: w, height: h);
   }
+
+  /// Applies a perceptual Rec.709 Gradient Map in a background Isolate while
+  /// preserving original alpha verbatim (transparent backgrounds stay transparent).
+  static Future<Uint8List> applyGradientMapAsync({
+    required Uint8List rgba,
+    required List<int> stopsArgb,
+    required double strength,
+  }) async {
+    if (stopsArgb.length < 2 || strength <= 0.001) return rgba;
+    final mix = strength.clamp(0.0, 1.0).toDouble();
+    final copy = Uint8List.fromList(rgba);
+    final stops = List<int>.from(stopsArgb);
+    return Isolate.run(() {
+      final n = stops.length;
+      final sr = List<double>.generate(n, (i) => ((stops[i] >> 16) & 0xFF).toDouble());
+      final sg = List<double>.generate(n, (i) => ((stops[i] >> 8) & 0xFF).toDouble());
+      final sb = List<double>.generate(n, (i) => (stops[i] & 0xFF).toDouble());
+      final maxSeg = n - 1;
+      for (var i = 0; i < copy.length; i += 4) {
+        final a = copy[i + 3];
+        if (a == 0) continue;
+        final r = copy[i].toDouble();
+        final g = copy[i + 1].toDouble();
+        final b = copy[i + 2].toDouble();
+        final luma = ((0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0).clamp(0.0, 1.0).toDouble();
+        final scaled = luma * maxSeg;
+        final lo = scaled.floor().clamp(0, maxSeg).toInt();
+        final hi = (lo + 1).clamp(0, maxSeg).toInt();
+        final t = scaled - lo;
+        final mr = sr[lo] + (sr[hi] - sr[lo]) * t;
+        final mg = sg[lo] + (sg[hi] - sg[lo]) * t;
+        final mb = sb[lo] + (sb[hi] - sb[lo]) * t;
+        copy[i] = (r + (mr - r) * mix).round().clamp(0, 255).toInt();
+        copy[i + 1] = (g + (mg - g) * mix).round().clamp(0, 255).toInt();
+        copy[i + 2] = (b + (mb - b) * mix).round().clamp(0, 255).toInt();
+      }
+      return copy;
+    });
+  }
+
+  /// True inverse (backward) displacement Liquify kernel with C¹ cubic falloff
+  /// `(1 - r²)²` and bilinear sub-pixel sampling so pushes/pinches/bloats/twirls
+  /// deform pixels smoothly with zero holes, tearing, or visible brush seams.
+  ///
+  /// [mode]: `'push' | 'pinch' | 'bloat' | 'twirl'`
+  static bool applyLiquifyStep({
+    required Uint8List rgba,
+    required int width,
+    required int height,
+    required double centerX,
+    required double centerY,
+    required double radius,
+    required double deltaX,
+    required double deltaY,
+    required double strength,
+    required String mode,
+    required bool alphaLock,
+  }) {
+    if (width <= 1 || height <= 1 || radius < 2.0) return false;
+    final r = radius;
+    final rSq = r * r;
+    final x0 = math.max(0, (centerX - r).floor());
+    final y0 = math.max(0, (centerY - r).floor());
+    final x1 = math.min(width - 1, (centerX + r).ceil());
+    final y1 = math.min(height - 1, (centerY + r).ceil());
+    final bw = x1 - x0 + 1;
+    final bh = y1 - y0 + 1;
+    if (bw <= 0 || bh <= 0) return false;
+
+    final s = strength.clamp(0.05, 1.0).toDouble();
+    final isPush = mode == 'push';
+    if (isPush && deltaX * deltaX + deltaY * deltaY < 0.01) return false;
+
+    // Snapshot only the local bounding box (fast, zero full-canvas copy!).
+    final src = Uint8List(bw * bh * 4);
+    for (var y = y0; y <= y1; y++) {
+      final srcRow = (y * width + x0) * 4;
+      final dstRow = ((y - y0) * bw) * 4;
+      src.setRange(dstRow, dstRow + bw * 4, rgba, srcRow);
+    }
+
+    final maxX = width - 1.001;
+    final maxY = height - 1.001;
+
+    for (var y = y0; y <= y1; y++) {
+      final dy = y - centerY;
+      final dySq = dy * dy;
+      for (var x = x0; x <= x1; x++) {
+        final dx = x - centerX;
+        final dSq = dx * dx + dySq;
+        if (dSq >= rSq) continue;
+
+        final q = 1.0 - (dSq / rSq);
+        final w = q * q; // C1 smooth cubic bell falloff
+
+        double sampleX;
+        double sampleY;
+        switch (mode) {
+          case 'pinch':
+            final factor = 1.0 + s * 0.42 * w;
+            sampleX = centerX + dx * factor;
+            sampleY = centerY + dy * factor;
+          case 'bloat':
+            final factor = (1.0 - s * 0.34 * w).clamp(0.35, 1.0).toDouble();
+            sampleX = centerX + dx * factor;
+            sampleY = centerY + dy * factor;
+          case 'twirl':
+            final angle = -s * 0.36 * w;
+            final ca = math.cos(angle);
+            final sa = math.sin(angle);
+            sampleX = centerX + dx * ca - dy * sa;
+            sampleY = centerY + dx * sa + dy * ca;
+          default: // 'push'
+            final k = s * 0.92 * w;
+            sampleX = x - deltaX * k;
+            sampleY = y - deltaY * k;
+        }
+
+        // Clamp sample coordinate cleanly inside image bounds.
+        if (sampleX < 0) sampleX = 0;
+        if (sampleY < 0) sampleY = 0;
+        if (sampleX > maxX) sampleX = maxX;
+        if (sampleY > maxY) sampleY = maxY;
+
+        final ix = sampleX.floor();
+        final iy = sampleY.floor();
+        final fx = sampleX - ix;
+        final fy = sampleY - iy;
+        final invFx = 1.0 - fx;
+        final invFy = 1.0 - fy;
+
+        final w00 = invFx * invFy;
+        final w10 = fx * invFy;
+        final w01 = invFx * fy;
+        final w11 = fx * fy;
+
+        // Read from local snapshot when inside bbox, otherwise from global rgba.
+        int p00r, p00g, p00b, p00a;
+        int p10r, p10g, p10b, p10a;
+        int p01r, p01g, p01b, p01a;
+        int p11r, p11g, p11b, p11a;
+
+        if (ix >= x0 && ix + 1 <= x1 && iy >= y0 && iy + 1 <= y1) {
+          final lx = ix - x0;
+          final ly = iy - y0;
+          final i00 = (ly * bw + lx) * 4;
+          final i10 = i00 + 4;
+          final i01 = i00 + bw * 4;
+          final i11 = i01 + 4;
+          p00r = src[i00]; p00g = src[i00 + 1]; p00b = src[i00 + 2]; p00a = src[i00 + 3];
+          p10r = src[i10]; p10g = src[i10 + 1]; p10b = src[i10 + 2]; p10a = src[i10 + 3];
+          p01r = src[i01]; p01g = src[i01 + 1]; p01b = src[i01 + 2]; p01a = src[i01 + 3];
+          p11r = src[i11]; p11g = src[i11 + 1]; p11b = src[i11 + 2]; p11a = src[i11 + 3];
+        } else {
+          final i00 = (iy * width + ix) * 4;
+          final i10 = (iy * width + math.min(width - 1, ix + 1)) * 4;
+          final i01 = (math.min(height - 1, iy + 1) * width + ix) * 4;
+          final i11 = (math.min(height - 1, iy + 1) * width + math.min(width - 1, ix + 1)) * 4;
+          p00r = rgba[i00]; p00g = rgba[i00 + 1]; p00b = rgba[i00 + 2]; p00a = rgba[i00 + 3];
+          p10r = rgba[i10]; p10g = rgba[i10 + 1]; p10b = rgba[i10 + 2]; p10a = rgba[i10 + 3];
+          p01r = rgba[i01]; p01g = rgba[i01 + 1]; p01b = rgba[i01 + 2]; p01a = rgba[i01 + 3];
+          p11r = rgba[i11]; p11g = rgba[i11 + 1]; p11b = rgba[i11 + 2]; p11a = rgba[i11 + 3];
+        }
+
+        // Premultiply RGB during bilinear interpolation to avoid dark fringes on transparent edges.
+        final a00 = p00a / 255.0;
+        final a10 = p10a / 255.0;
+        final a01 = p01a / 255.0;
+        final a11 = p11a / 255.0;
+        final outA = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+
+        final dIdx = (y * width + x) * 4;
+        if (outA < 0.002) {
+          rgba[dIdx] = 0;
+          rgba[dIdx + 1] = 0;
+          rgba[dIdx + 2] = 0;
+          if (!alphaLock) rgba[dIdx + 3] = 0;
+        } else {
+          final pr = p00r * a00 * w00 + p10r * a10 * w10 + p01r * a01 * w01 + p11r * a11 * w11;
+          final pg = p00g * a00 * w00 + p10g * a10 * w10 + p01g * a01 * w01 + p11g * a11 * w11;
+          final pb = p00b * a00 * w00 + p10b * a10 * w10 + p01b * a01 * w01 + p11b * a11 * w11;
+          rgba[dIdx] = (pr / outA).round().clamp(0, 255).toInt();
+          rgba[dIdx + 1] = (pg / outA).round().clamp(0, 255).toInt();
+          rgba[dIdx + 2] = (pb / outA).round().clamp(0, 255).toInt();
+          if (!alphaLock) rgba[dIdx + 3] = (outA * 255.0).round().clamp(0, 255).toInt();
+        }
+      }
+    }
+    return true;
+  }
+
+  /// Extracts a cohesive [count]-color palette from RGBA pixels using deterministic
+  /// K-Means clustering in a background Isolate, sorted dark-to-light by Rec.709 luminance.
+  static Future<List<int>> extractPaletteAsync(Uint8List rgba, {int count = 6}) async {
+    final k = count.clamp(2, 12).toInt();
+    final copy = Uint8List.fromList(rgba);
+    return Isolate.run(() {
+      final samples = <int>[];
+      final stride = math.max(1, (copy.length ~/ 4) ~/ 1800) * 4;
+      for (var i = 0; i < copy.length; i += stride) {
+        if (copy[i + 3] < 120) continue;
+        samples.add((copy[i] << 16) | (copy[i + 1] << 8) | copy[i + 2]);
+      }
+      if (samples.isEmpty) return <int>[];
+
+      // Spread initial centroids evenly across sorted luminance for deterministic variety.
+      samples.sort((a, b) {
+        final la = 0.2126 * ((a >> 16) & 0xFF) + 0.7152 * ((a >> 8) & 0xFF) + 0.0722 * (a & 0xFF);
+        final lb = 0.2126 * ((b >> 16) & 0xFF) + 0.7152 * ((b >> 8) & 0xFF) + 0.0722 * (b & 0xFF);
+        return la.compareTo(lb);
+      });
+      final cr = List<double>.filled(k, 0);
+      final cg = List<double>.filled(k, 0);
+      final cb = List<double>.filled(k, 0);
+      for (var j = 0; j < k; j++) {
+        final idx = ((j + 0.5) * samples.length / k).floor().clamp(0, samples.length - 1).toInt();
+        final px = samples[idx];
+        cr[j] = ((px >> 16) & 0xFF).toDouble();
+        cg[j] = ((px >> 8) & 0xFF).toDouble();
+        cb[j] = (px & 0xFF).toDouble();
+      }
+
+      final sumR = List<double>.filled(k, 0);
+      final sumG = List<double>.filled(k, 0);
+      final sumB = List<double>.filled(k, 0);
+      final cnt = List<int>.filled(k, 0);
+
+      for (var iter = 0; iter < 10; iter++) {
+        for (var j = 0; j < k; j++) {
+          sumR[j] = 0;
+          sumG[j] = 0;
+          sumB[j] = 0;
+          cnt[j] = 0;
+        }
+        for (final px in samples) {
+          final r = ((px >> 16) & 0xFF).toDouble();
+          final g = ((px >> 8) & 0xFF).toDouble();
+          final b = (px & 0xFF).toDouble();
+          var best = 0;
+          var bestD = double.infinity;
+          for (var j = 0; j < k; j++) {
+            final dr = r - cr[j];
+            final dg = g - cg[j];
+            final db = b - cb[j];
+            final d = 2.0 * dr * dr + 4.0 * dg * dg + 2.0 * db * db;
+            if (d < bestD) {
+              bestD = d;
+              best = j;
+            }
+          }
+          sumR[best] += r;
+          sumG[best] += g;
+          sumB[best] += b;
+          cnt[best]++;
+        }
+        for (var j = 0; j < k; j++) {
+          if (cnt[j] > 0) {
+            cr[j] = sumR[j] / cnt[j];
+            cg[j] = sumG[j] / cnt[j];
+            cb[j] = sumB[j] / cnt[j];
+          }
+        }
+      }
+
+      final out = <int>[];
+      for (var j = 0; j < k; j++) {
+        if (cnt[j] == 0) continue;
+        final ri = cr[j].round().clamp(0, 255).toInt();
+        final gi = cg[j].round().clamp(0, 255).toInt();
+        final bi = cb[j].round().clamp(0, 255).toInt();
+        final argb = 0xFF000000 | (ri << 16) | (gi << 8) | bi;
+        if (!out.contains(argb)) out.add(argb);
+      }
+      out.sort((a, b) {
+        final la = 0.2126 * ((a >> 16) & 0xFF) + 0.7152 * ((a >> 8) & 0xFF) + 0.0722 * (a & 0xFF);
+        final lb = 0.2126 * ((b >> 16) & 0xFF) + 0.7152 * ((b >> 8) & 0xFF) + 0.0722 * (b & 0xFF);
+        return la.compareTo(lb);
+      });
+      return out;
+    });
+  }
 }

@@ -97,6 +97,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   bool _bucketGapRecognition = true;
   bool _bucketActiveLayerOnly = true;
   bool _bucketBusy = false;
+  BucketMode _bucketMode = BucketMode.fill;
+  bool _gradientUseSecondary = false;
+  Color _gradientToColor = const Color(0xFFFFFFFF);
+  Offset? _gradStart;
+  Offset? _gradEnd;
   Uint8List? _selectionMask;
   int _selMaskW = 0;
   int _selMaskH = 0;
@@ -127,6 +132,18 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   int _smudgeCarryDim = 0;
   bool _smudgeUpdating = false;
   bool _smudgeDirty = false;
+
+  // Precision inverse-mapped Liquify state
+  LiquifyMode _liquifyMode = LiquifyMode.push;
+  double _liquifyStrength = 0.55;
+  Uint8List? _liquifyRgba;
+  ui.Image? _liquifyOrigImg;
+  int _liquifyW = 0;
+  int _liquifyH = 0;
+  Offset? _liquifyPrevPt;
+  Offset? _liquifyCursorPt;
+  bool _liquifyUpdating = false;
+  bool _liquifyDirty = false;
 
   // Mirror view (horizontal flip check), recent colors, and landscape slider rail
   bool _mirrorView = false;
@@ -162,6 +179,11 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   Offset? _smoothedPt;
   List<Offset> _currentStroke = [];
   List<double> _currentStrokeTimes = [];
+  List<double> _currentStrokePressures = [];
+  List<double> _currentStrokeTilts = [];
+  bool _stylusActive = false;
+  double _liveStylusPressure = 1.0;
+  double _liveStylusTilt = 0.0;
   final Stopwatch _strokeClock = Stopwatch();
   final ValueNotifier<int> _previewTick = ValueNotifier<int>(0);
   Path? _previewPath;
@@ -645,15 +667,39 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     if (_activeTool == StudioTool.magicWand) {
       await _runMagicWandAt(pt);
     } else if (_activeTool == StudioTool.bucket) {
-      await _runBucketFillAt(pt);
+      if (_bucketMode == BucketMode.fill) {
+        if (!_guardUnlocked()) return;
+        await _runBucketFillAt(pt);
+      }
     } else if (_activeTool == StudioTool.eyedropper && _eyedropperActive) {
       _finishEyedropper();
     } else if (!_disableTaps &&
         !_shapeApplies &&
         (_activeTool == StudioTool.brush || _activeTool == StudioTool.eraser)) {
+      if (!_guardUnlocked()) return;
       _recordRecentColor(_brushColor);
       await _stampTapDot(pt);
     }
+  }
+
+  StudioLayer? get _referenceLayer {
+    for (final l in _layers) {
+      if (l.isReference && l.visible && l.image != null) return l;
+    }
+    return null;
+  }
+
+  bool _guardUnlocked() {
+    if (!_activeLayer.locked) return true;
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Layer is locked. Unlock it in Layers to edit.'),
+          duration: Duration(milliseconds: 1200),
+        ),
+      );
+    }
+    return false;
   }
 
   Future<void> _stampTapDot(Offset pt) async {
@@ -763,6 +809,12 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
         isEraser: _isEraserMode,
         stabilizer: _stabilizer,
         timestampsMs: times.length == perCopy[c].length ? times : null,
+        pressures: _stylusActive && _currentStrokePressures.length == perCopy[c].length
+            ? _currentStrokePressures
+            : null,
+        tilts: _stylusActive && _currentStrokeTilts.length == perCopy[c].length
+            ? _currentStrokeTilts
+            : null,
         seed: _strokeSeed + c * 97,
       );
     }
@@ -809,15 +861,25 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       return;
     }
     if (_activeTool == StudioTool.bucket) {
-      await _runBucketFillAt(pt);
+      if (!_guardUnlocked()) return;
+      if (_bucketMode == BucketMode.fill) {
+        await _runBucketFillAt(pt);
+      } else {
+        setState(() {
+          _gradStart = pt;
+          _gradEnd = pt;
+        });
+      }
       return;
     }
     if (_activeTool == StudioTool.transform) {
+      if (!_guardUnlocked()) return;
       _strokeStart = d.localPosition;
       _transformDragMode = 'move';
       return;
     }
     if (_activeTool == StudioTool.blur) {
+      if (!_guardUnlocked()) return;
       _pushUndo();
       _strokeStart = pt;
       _smoothedPt = pt;
@@ -827,6 +889,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       return;
     }
     if (_activeTool == StudioTool.smudge) {
+      if (!_guardUnlocked()) return;
       final ready = await _prepareSmudgeSnapshot(pt);
       if (!ready) {
         if (mounted) {
@@ -847,7 +910,34 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       _previewTick.value++;
       return;
     }
+    if (_activeTool == StudioTool.liquify) {
+      if (!_guardUnlocked()) return;
+      final ready = await _prepareLiquifySnapshot(pt);
+      if (!ready) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Draw on this layer first to liquify.'),
+              duration: Duration(milliseconds: 1300),
+            ),
+          );
+        }
+        return;
+      }
+      _pushUndo();
+      _strokeStart = pt;
+      _liquifyPrevPt = pt;
+      _liquifyCursorPt = pt;
+      if (_liquifyMode != LiquifyMode.push) {
+        _liquifyStepTo(pt);
+        _flushLiquifyImage(force: false);
+      }
+      _previewPath = null;
+      _previewTick.value++;
+      return;
+    }
 
+    if (!_guardUnlocked()) return;
     _pushUndo();
     if (!_isEraserMode) _recordRecentColor(_brushColor);
     _strokeSeed++;
@@ -858,6 +948,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     _smoothedPt = pt;
     _currentStroke = [pt];
     _currentStrokeTimes = [0.0];
+    _currentStrokePressures = [_liveStylusPressure];
+    _currentStrokeTilts = [_liveStylusTilt];
     _previewPath = _dabBrushApplies ? null : _buildPreviewPath();
     _previewTick.value++;
   }
@@ -878,6 +970,17 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       });
       return;
     }
+    if (_activeTool == StudioTool.bucket && _gradStart != null) {
+      setState(() => _gradEnd = raw);
+      return;
+    }
+    if (_activeTool == StudioTool.liquify && _strokeStart != null) {
+      _liquifyCursorPt = raw;
+      _liquifyStepTo(raw);
+      _flushLiquifyImage(force: false);
+      _previewTick.value++;
+      return;
+    }
     if (_strokeStart == null) return;
 
     var next = _stabilizer.method == StabilizerMethod.realTime && _smoothedPt != null
@@ -896,6 +999,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     _smoothedPt = next;
     _currentStroke.add(next);
     _currentStrokeTimes.add(_strokeClock.elapsedMicroseconds / 1000.0);
+    _currentStrokePressures.add(_liveStylusPressure);
+    _currentStrokeTilts.add(_liveStylusTilt);
 
     if (_activeTool == StudioTool.blur) {
       if (!_blurApplying) {
@@ -927,6 +1032,32 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     if (_activeTool == StudioTool.transform) {
       _strokeStart = null;
       _transformDragMode = null;
+      return;
+    }
+    if (_activeTool == StudioTool.bucket && _gradStart != null && _gradEnd != null) {
+      final a = _gradStart!;
+      final b = _gradEnd!;
+      setState(() {
+        _gradStart = null;
+        _gradEnd = null;
+      });
+      await _commitGradientFill(a, b);
+      return;
+    }
+    if (_activeTool == StudioTool.liquify) {
+      await _flushLiquifyImage(force: true);
+      _liquifyRgba = null;
+      _liquifyOrigImg = null;
+      _liquifyPrevPt = null;
+      _liquifyCursorPt = null;
+      _liquifyW = 0;
+      _liquifyH = 0;
+      _liquifyDirty = false;
+      setState(() {
+        _previewPath = null;
+        _currentStroke = [];
+        _strokeStart = null;
+      });
       return;
     }
     if (_currentStroke.isEmpty) return;
@@ -1016,6 +1147,8 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     _previewPath = null;
     _currentStroke = [];
     _currentStrokeTimes = [];
+    _currentStrokePressures = [];
+    _currentStrokeTilts = [];
     _strokeStart = null;
     _smoothedPt = null;
     _previewTick.value++;
@@ -1163,9 +1296,17 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     if (_bucketBusy) return;
     _bucketBusy = true;
     try {
-      final flat = await _flattenCanvas(includeBg: true);
-      final raster = await RasterOps.rasterizeForAnalysis(flat, maxSide: 1400);
-      flat.dispose();
+      final refLayer = _referenceLayer;
+      ui.Image sourceImg;
+      var disposeSource = false;
+      if (refLayer != null && refLayer.image != null) {
+        sourceImg = refLayer.image!;
+      } else {
+        sourceImg = await _flattenCanvas(includeBg: true);
+        disposeSource = true;
+      }
+      final raster = await RasterOps.rasterizeForAnalysis(sourceImg, maxSide: 1400);
+      if (disposeSource) sourceImg.dispose();
       if (!mounted) return;
 
       final sx = ((pt.dx / _canvasSize.width) * raster.width)
@@ -1247,11 +1388,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
           ? await RasterOps.isPixelTransparent(activeImg, nx, ny)
           : true;
 
-      // Universal standalone rule: by default Bucket ONLY inspects the active layer
-      // so shapes/opacity on other layers NEVER interfere with filling this layer.
+      // Reference Layer priority: if any visible layer is marked REF, analyze it
+      // while painting the filled pixels safely onto the active layer underneath.
+      final refLayer = _referenceLayer;
+      final usingRef = refLayer != null && refLayer.id != activeLayer.id;
       ui.Image sourceImg;
       var shouldDisposeSource = false;
-      if (_bucketActiveLayerOnly) {
+      if (usingRef && refLayer.image != null) {
+        sourceImg = refLayer.image!;
+      } else if (_bucketActiveLayerOnly) {
         if (activeImg == null) {
           _pushUndo();
           await _commitPathToActiveLayer(
@@ -1628,6 +1773,124 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     }
   }
 
+  Future<bool> _prepareLiquifySnapshot(Offset startPt) async {
+    final img = _activeLayer.image;
+    if (img == null) return false;
+    final raster = await RasterOps.rasterizeForAnalysis(img, maxSide: 1024);
+    if (!mounted) return false;
+    _liquifyRgba = Uint8List.fromList(raster.rgba);
+    _liquifyOrigImg = img;
+    _liquifyW = raster.width;
+    _liquifyH = raster.height;
+    _liquifyPrevPt = startPt;
+    _liquifyDirty = false;
+    return true;
+  }
+
+  void _liquifyStepTo(Offset nextPt) {
+    final rgba = _liquifyRgba;
+    final prev = _liquifyPrevPt;
+    if (rgba == null || prev == null || _liquifyW <= 0 || _liquifyH <= 0) return;
+
+    final sx = _liquifyW / _canvasSize.width;
+    final sy = _liquifyH / _canvasSize.height;
+    final cx = nextPt.dx * sx;
+    final cy = nextPt.dy * sy;
+    final dx = (nextPt.dx - prev.dx) * sx;
+    final dy = (nextPt.dy - prev.dy) * sy;
+    final radius = math.max(12.0, _brushSize * 1.45 * sx).clamp(12.0, 260.0).toDouble();
+
+    final modeStr = _liquifyMode.name;
+    final changed = RasterOps.applyLiquifyStep(
+      rgba: rgba,
+      width: _liquifyW,
+      height: _liquifyH,
+      centerX: cx,
+      centerY: cy,
+      radius: radius,
+      deltaX: dx,
+      deltaY: dy,
+      strength: _liquifyStrength,
+      mode: modeStr,
+      alphaLock: _activeLayer.alphaLock,
+    );
+    _liquifyPrevPt = nextPt;
+    if (changed) _liquifyDirty = true;
+  }
+
+  Future<void> _flushLiquifyImage({required bool force}) async {
+    if (!_liquifyDirty || _liquifyRgba == null || _liquifyW <= 0 || _liquifyH <= 0) return;
+    if (_liquifyUpdating && !force) return;
+    while (_liquifyUpdating && force) {
+      await Future<void>.delayed(const Duration(milliseconds: 8));
+    }
+    if (!_liquifyDirty || _liquifyRgba == null) return;
+    _liquifyUpdating = true;
+    _liquifyDirty = false;
+    try {
+      final decoded = await RasterOps.decodeRgbaToImage(
+        Uint8List.fromList(_liquifyRgba!),
+        _liquifyW,
+        _liquifyH,
+      );
+      if (!mounted) {
+        decoded.dispose();
+        return;
+      }
+      final w = _canvasSize.width.round();
+      final h = _canvasSize.height.round();
+      final rec = ui.PictureRecorder();
+      final c = ui.Canvas(rec, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+      final src = Rect.fromLTWH(0, 0, decoded.width.toDouble(), decoded.height.toDouble());
+      final dst = Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble());
+      if (_selectionClipPath != null && _liquifyOrigImg != null) {
+        c.drawImage(_liquifyOrigImg!, Offset.zero, Paint());
+        c.save();
+        c.clipPath(_selectionClipPath!);
+        c.drawImageRect(decoded, src, dst, Paint()..filterQuality = FilterQuality.medium);
+        c.restore();
+      } else {
+        c.drawImageRect(decoded, src, dst, Paint()..filterQuality = FilterQuality.medium);
+      }
+      decoded.dispose();
+      final pic = rec.endRecording();
+      final updated = await pic.toImage(w, h);
+      pic.dispose();
+      if (!mounted) {
+        updated.dispose();
+        return;
+      }
+      setState(() {
+        _layers[_activeLayerIdx] = _activeLayer.copyMeta()..image = updated;
+      });
+    } finally {
+      _liquifyUpdating = false;
+    }
+  }
+
+  Future<void> _commitGradientFill(Offset start, Offset end) async {
+    if ((end - start).distance < 6) return;
+    _pushUndo();
+    _recordRecentColor(_brushColor);
+    final a = _brushColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble());
+    final b = _gradientUseSecondary
+        ? _gradientToColor.withValues(alpha: _brushOpacity.clamp(0.05, 1.0).toDouble())
+        : _brushColor.withValues(alpha: 0.0);
+    final shader = _bucketMode == BucketMode.radialGrad
+        ? ui.Gradient.radial(
+            start,
+            math.max(12.0, (end - start).distance),
+            [a, b],
+          )
+        : ui.Gradient.linear(start, end, [a, b]);
+    await _commitPathToActiveLayer(
+      Path()..addRect(Offset.zero & _canvasSize),
+      Paint()
+        ..shader = shader
+        ..style = PaintingStyle.fill,
+    );
+  }
+
   void _invertActiveSelection() {
     if (_selectionMask != null && _selMaskW > 0 && _selMaskH > 0) {
       final inv = Uint8List(_selectionMask!.length);
@@ -1775,6 +2038,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   }
 
   Future<void> _applyFilterPreview() async {
+    if (!_guardUnlocked()) return;
     final layer = _activeLayer;
     if (layer.image == null) return;
     _pushUndo();
@@ -1792,10 +2056,38 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     final gw = 0.7152 * (1 - sat);
     final bw = 0.0722 * (1 - sat);
 
+    // Build orthonormal Rec.709 hue rotation around luminance axis (1, 1, 1).
+    final rad = _filters.hueShift * math.pi / 180.0;
+    final cosA = math.cos(rad);
+    final sinA = math.sin(rad);
+    const lR = 0.2126;
+    const lG = 0.7152;
+    const lB = 0.0722;
+    final h00 = lR + cosA * (1 - lR) + sinA * (-lR);
+    final h01 = lG + cosA * (-lG) + sinA * (-lG);
+    final h02 = lB + cosA * (-lB) + sinA * (1 - lB);
+    final h10 = lR + cosA * (-lR) + sinA * 0.143;
+    final h11 = lG + cosA * (1 - lG) + sinA * 0.140;
+    final h12 = lB + cosA * (-lB) + sinA * (-0.283);
+    final h20 = lR + cosA * (-lR) + sinA * (-(1 - lR));
+    final h21 = lG + cosA * (-lG) + sinA * lG;
+    final h22 = lB + cosA * (1 - lB) + sinA * lB;
+
+    // Multiply hue rotation * saturation/contrast/invert matrix.
+    final s00 = (rw + sat) * con * inv;
+    final s01 = gw * con * inv;
+    final s02 = bw * con * inv;
+    final s10 = rw * con * inv;
+    final s11 = (gw + sat) * con * inv;
+    final s12 = bw * con * inv;
+    final s20 = rw * con * inv;
+    final s21 = gw * con * inv;
+    final s22 = (bw + sat) * con * inv;
+
     final matrix = <double>[
-      (rw + sat) * con * inv, gw * con * inv, bw * con * inv, 0, bri + invOffset,
-      rw * con * inv, (gw + sat) * con * inv, bw * con * inv, 0, bri + invOffset,
-      rw * con * inv, gw * con * inv, (bw + sat) * con * inv, 0, bri + invOffset,
+      h00 * s00 + h01 * s10 + h02 * s20, h00 * s01 + h01 * s11 + h02 * s21, h00 * s02 + h01 * s12 + h02 * s22, 0, bri + invOffset,
+      h10 * s00 + h11 * s10 + h12 * s20, h10 * s01 + h11 * s11 + h12 * s21, h10 * s02 + h11 * s12 + h12 * s22, 0, bri + invOffset,
+      h20 * s00 + h21 * s10 + h22 * s20, h20 * s01 + h21 * s11 + h22 * s21, h20 * s02 + h21 * s12 + h22 * s22, 0, bri + invOffset,
       0, 0, 0, 1, 0,
     ];
 
@@ -1805,8 +2097,47 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     }
     c.drawImage(layer.image!, Offset.zero, paint);
     final pic = rec.endRecording();
-    final out = await pic.toImage(w, h);
+    var out = await pic.toImage(w, h);
     pic.dispose();
+
+    // Optional perceptual Gradient Map pass in background Isolate.
+    if (_filters.gradientMapId != 'none') {
+      final preset = kGradientMapPresets.firstWhere(
+        (p) => p.id == _filters.gradientMapId,
+        orElse: () => kGradientMapPresets.first,
+      );
+      if (preset.stops.length >= 2) {
+        final raster = await RasterOps.rasterizeForAnalysis(out, maxSide: 2048);
+        final mapped = await RasterOps.applyGradientMapAsync(
+          rgba: raster.rgba,
+          stopsArgb: preset.stops,
+          strength: _filters.gradientMapStrength,
+        );
+        final mappedImg = await RasterOps.decodeRgbaToImage(mapped, raster.width, raster.height);
+        out.dispose();
+        if (raster.width == w && raster.height == h) {
+          out = mappedImg;
+        } else {
+          final r2 = ui.PictureRecorder();
+          final c2 = ui.Canvas(r2, Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()));
+          c2.drawImageRect(
+            mappedImg,
+            Rect.fromLTWH(0, 0, mappedImg.width.toDouble(), mappedImg.height.toDouble()),
+            Rect.fromLTWH(0, 0, w.toDouble(), h.toDouble()),
+            Paint()..filterQuality = FilterQuality.medium,
+          );
+          mappedImg.dispose();
+          final p2 = r2.endRecording();
+          out = await p2.toImage(w, h);
+          p2.dispose();
+        }
+      }
+    }
+
+    if (!mounted) {
+      out.dispose();
+      return;
+    }
     setState(() {
       _layers[_activeLayerIdx] = layer.copyMeta()..image = out;
     });
@@ -1862,6 +2193,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
   }
 
   Future<void> _stampFrameDivider(int rows, int cols, double gutter, double border) async {
+    if (!_guardUnlocked()) return;
     _pushUndo();
     final w = _canvasSize.width;
     final h = _canvasSize.height;
@@ -1973,6 +2305,20 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
               child: Listener(
                 onPointerDown: (e) {
                   setState(() => _activePointers.add(e.pointer));
+                  final isStylus = e.kind == ui.PointerDeviceKind.stylus ||
+                      e.kind == ui.PointerDeviceKind.invertedStylus;
+                  if (isStylus) {
+                    _stylusActive = true;
+                    final span = e.pressureMax - e.pressureMin;
+                    _liveStylusPressure = span > 0.001
+                        ? ((e.pressure - e.pressureMin) / span).clamp(0.05, 1.0).toDouble()
+                        : 1.0;
+                    _liveStylusTilt = e.tilt.clamp(0.0, 1.4).toDouble();
+                  } else if (_activePointers.length == 1) {
+                    _stylusActive = false;
+                    _liveStylusPressure = 1.0;
+                    _liveStylusTilt = 0.0;
+                  }
                   final count = _activePointers.length;
                   if (count > _twoFingerPeakCount) _twoFingerPeakCount = count;
                   if (count == 1) {
@@ -1985,6 +2331,16 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                   }
                 },
                 onPointerMove: (e) {
+                  final isStylus = e.kind == ui.PointerDeviceKind.stylus ||
+                      e.kind == ui.PointerDeviceKind.invertedStylus;
+                  if (isStylus) {
+                    _stylusActive = true;
+                    final span = e.pressureMax - e.pressureMin;
+                    _liveStylusPressure = span > 0.001
+                        ? ((e.pressure - e.pressureMin) / span).clamp(0.05, 1.0).toDouble()
+                        : 1.0;
+                    _liveStylusTilt = e.tilt.clamp(0.0, 1.4).toDouble();
+                  }
                   final start = _twoFingerStarts[e.pointer];
                   if (start != null && (e.position - start).distance > 18) {
                     _twoFingerMoved = true;
@@ -2105,6 +2461,34 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                             ),
                           ),
                         ),
+                        if (_activeTool == StudioTool.bucket &&
+                            _gradStart != null &&
+                            _gradEnd != null)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: CustomPaint(
+                                painter: _GradientHandlePainter(
+                                  start: _gradStart!,
+                                  end: _gradEnd!,
+                                  colorA: _brushColor,
+                                  colorB: _gradientUseSecondary
+                                      ? _gradientToColor
+                                      : _brushColor.withValues(alpha: 0),
+                                ),
+                              ),
+                            ),
+                          ),
+                        if (_activeTool == StudioTool.liquify && _liquifyCursorPt != null)
+                          Positioned.fill(
+                            child: IgnorePointer(
+                              child: CustomPaint(
+                                painter: _LiquifyCursorPainter(
+                                  center: _liquifyCursorPt!,
+                                  radius: math.max(18.0, _brushSize * 1.45),
+                                ),
+                              ),
+                            ),
+                          ),
                         if (_activeTool == StudioTool.transform) _buildTransformCanvasOverlay(),
                         if (_pendingText != null) _buildPendingTextCanvasOverlay(_pendingText!),
                       ],
@@ -2478,21 +2862,24 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
               if (_pendingText != null ||
                   _activeTool == StudioTool.transform ||
                   (_activeTool == StudioTool.magicWand && !_uiCollapsed) ||
-                  (_activeTool == StudioTool.bucket && !_uiCollapsed))
+                  (_activeTool == StudioTool.bucket && !_uiCollapsed) ||
+                  (_activeTool == StudioTool.liquify && !_uiCollapsed))
                 Positioned(
                   bottom: 8,
                   left: 8,
                   right: 8,
                   child: Center(
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 520),
+                      constraints: const BoxConstraints(maxWidth: 560),
                       child: _pendingText != null
                           ? _buildPendingTextToolbar(_pendingText!)
                           : _activeTool == StudioTool.transform
                               ? _buildTransformBar()
                               : _activeTool == StudioTool.magicWand
                                   ? _buildMagicWandBar()
-                                  : _buildBucketBar(),
+                                  : _activeTool == StudioTool.liquify
+                                      ? _buildLiquifyBar()
+                                      : _buildBucketBar(),
                     ),
                   ),
                 ),
@@ -2806,6 +3193,9 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
               ] else if (_activeTool == StudioTool.bucket && !_uiCollapsed) ...[
                 _buildBucketBar(),
                 const SizedBox(height: 6),
+              ] else if (_activeTool == StudioTool.liquify && !_uiCollapsed) ...[
+                _buildLiquifyBar(),
+                const SizedBox(height: 6),
               ],
               if (!_uiCollapsed && _pendingText == null) ...[
                 Material(
@@ -3043,6 +3433,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
         StudioTool.eraser => Icons.cleaning_services_outlined,
         StudioTool.smudge => Icons.blur_on,
         StudioTool.blur => Icons.water_drop_outlined,
+        StudioTool.liquify => Icons.waves,
         StudioTool.bucket => Icons.format_color_fill,
         StudioTool.text => Icons.text_fields,
         StudioTool.frameDivider => Icons.grid_view,
@@ -3052,15 +3443,16 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
 
   String _toolDescription(StudioTool t) => switch (t) {
         StudioTool.transform => 'Drag, scale, rotate, or flip the active layer.',
-        StudioTool.magicWand => 'Tap any area to smart-select edges inside outlines (supports Add, Remove & Gap Recognition).',
+        StudioTool.magicWand => 'Tap any area to smart-select edges inside outlines (honors Reference Layer & Gap Recognition).',
         StudioTool.lasso => 'Draw a freehand loop to select an area (pauses Shape Tool while active).',
-        StudioTool.filter => 'Open brightness, contrast, saturation, blur, grayscale & invert adjustments.',
-        StudioTool.brush => 'Draw smooth strokes with your selected brush and color.',
+        StudioTool.filter => 'Brightness, contrast, saturation, hue shift, gradient maps, blur, grayscale & invert.',
+        StudioTool.brush => 'Draw smooth strokes with your selected brush and stylus pressure.',
         StudioTool.eraser => 'Erase pixels cleanly on the active layer.',
         StudioTool.smudge => 'Drag to pick up and smear existing colors smoothly on the active layer.',
         StudioTool.blur => 'Brush directly over existing artwork to softly blur background details.',
-        StudioTool.bucket => 'Smart flood fill using edge detection to fill cleanly inside shapes with zero white gap.',
-        StudioTool.text => 'Add text, pick a font, then drag, resize, and rotate it before applying.',
+        StudioTool.liquify => 'Push, pinch, bloat, or twirl pixels smoothly using inverse bilinear warping.',
+        StudioTool.bucket => 'Smart flood fill (honors Reference Layer) or Linear/Radial gradient fills.',
+        StudioTool.text => 'Add text, pick a font, then drag, resize (%), and rotate it before applying.',
         StudioTool.frameDivider => 'Insert evenly spaced manga/comic panel borders.',
         StudioTool.eyedropper => 'Hold and drag across the canvas to preview and pick any color.',
         StudioTool.canvas => 'Open view, grid, mirror view, manga guides, smooth edges, and theme settings.',
@@ -3221,7 +3613,15 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                   visible: copy.visible,
                   opacity: copy.opacity,
                   blendModeId: copy.blendModeId,
+                  clippingMask: copy.clippingMask,
+                  alphaLock: copy.alphaLock,
+                  locked: copy.locked,
+                  isReference: false,
                   image: copy.image,
+                  offsetX: copy.offsetX,
+                  offsetY: copy.offsetY,
+                  scale: copy.scale,
+                  rotation: copy.rotation,
                 ),
               );
               _activeLayerIdx++;
@@ -3229,7 +3629,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
             setSheetState(() {});
           },
           onDeleteLayer: () {
-            if (_layers.length <= 1) return;
+            if (_layers.length <= 1 || !_guardUnlocked()) return;
             _pushUndo();
             setState(() {
               _layers.removeAt(_activeLayerIdx);
@@ -3239,9 +3639,20 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
           },
           onMergeDown: () async {
             if (_activeLayerIdx <= 0) return;
-            _pushUndo();
             final lower = _layers[_activeLayerIdx - 1];
             final upper = _layers[_activeLayerIdx];
+            if (lower.locked || upper.locked) {
+              if (mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Unlock both layers before merging.'),
+                    duration: Duration(milliseconds: 1400),
+                  ),
+                );
+              }
+              return;
+            }
+            _pushUndo();
             final w = _canvasSize.width.round();
             final h = _canvasSize.height.round();
             final rec = ui.PictureRecorder();
@@ -3267,6 +3678,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
             setSheetState(() {});
           },
           onClearLayer: () async {
+            if (!_guardUnlocked()) return;
             _pushUndo();
             final blank = await createBlankImage(_canvasSize.width.round(), _canvasSize.height.round());
             setState(() => _layers[_activeLayerIdx] = _activeLayer.copyMeta()..image = blank);
@@ -3290,6 +3702,20 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
           },
           onToggleAlphaLock: () {
             setState(() => _activeLayer.alphaLock = !_activeLayer.alphaLock);
+            setSheetState(() {});
+          },
+          onToggleLock: () {
+            setState(() => _activeLayer.locked = !_activeLayer.locked);
+            setSheetState(() {});
+          },
+          onToggleReference: () {
+            setState(() {
+              final next = !_activeLayer.isReference;
+              for (final l in _layers) {
+                l.isReference = false;
+              }
+              _activeLayer.isReference = next;
+            });
             setSheetState(() {});
           },
           onBgModeChanged: (m) {
@@ -3733,6 +4159,38 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                     },
                   ),
                 ),
+                const Divider(height: 22),
+                const Text('Hardware Stylus (S Pen / USI)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
+                const SizedBox(height: 4),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Pressure → Size'),
+                  subtitle: const Text('Engages automatically only when using a stylus'),
+                  value: _stabilizer.stylusPressure,
+                  onChanged: (v) {
+                    setState(() => _stabilizer.stylusPressure = v);
+                    setS(() {});
+                  },
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Pressure → Opacity'),
+                  value: _stabilizer.stylusOpacity,
+                  onChanged: (v) {
+                    setState(() => _stabilizer.stylusOpacity = v);
+                    setS(() {});
+                  },
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Tilt Shading'),
+                  subtitle: const Text('Widens Sketch/grain brushes when angled sideways'),
+                  value: _stabilizer.stylusTilt,
+                  onChanged: (v) {
+                    setState(() => _stabilizer.stylusTilt = v);
+                    setS(() {});
+                  },
+                ),
               ],
             ),
           ),
@@ -4085,7 +4543,81 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
                 _fxRow('Brightness', _filters.brightness, -100, 100, (v) => setS(() => _filters.brightness = v)),
                 _fxRow('Contrast', _filters.contrast, 0.2, 2.5, (v) => setS(() => _filters.contrast = v)),
                 _fxRow('Saturation', _filters.saturation, 0, 2.5, (v) => setS(() => _filters.saturation = v)),
+                _fxRow('Hue ${_filters.hueShift.round()}°', _filters.hueShift, -180, 180, (v) => setS(() => _filters.hueShift = v)),
                 _fxRow('Blur', _filters.blur, 0, 20, (v) => setS(() => _filters.blur = v)),
+                const SizedBox(height: 6),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Gradient Map',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                      color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                SizedBox(
+                  height: 36,
+                  child: ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: kGradientMapPresets.length,
+                    separatorBuilder: (_, _) => const SizedBox(width: 6),
+                    itemBuilder: (_, idx) {
+                      final p = kGradientMapPresets[idx];
+                      final selected = _filters.gradientMapId == p.id;
+                      return ChoiceChip(
+                        showCheckmark: false,
+                        visualDensity: VisualDensity.compact,
+                        avatar: p.stops.length >= 2
+                            ? Container(
+                                width: 16,
+                                height: 16,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  gradient: LinearGradient(
+                                    colors: p.stops.map((c) => Color(c)).toList(),
+                                  ),
+                                ),
+                              )
+                            : null,
+                        label: Text(p.name, style: const TextStyle(fontSize: 11.5)),
+                        selected: selected,
+                        onSelected: (_) => setS(() => _filters.gradientMapId = p.id),
+                      );
+                    },
+                  ),
+                ),
+                if (_filters.gradientMapId != 'none') ...[
+                  const SizedBox(height: 6),
+                  Builder(
+                    builder: (_) {
+                      final p = kGradientMapPresets.firstWhere(
+                        (e) => e.id == _filters.gradientMapId,
+                        orElse: () => kGradientMapPresets.first,
+                      );
+                      if (p.stops.length < 2) return const SizedBox.shrink();
+                      return Container(
+                        height: 10,
+                        decoration: BoxDecoration(
+                          borderRadius: BorderRadius.circular(5),
+                          gradient: LinearGradient(
+                            colors: p.stops.map((c) => Color(c)).toList(),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                  _fxRow(
+                    'Mix ${(_filters.gradientMapStrength * 100).round()}%',
+                    _filters.gradientMapStrength,
+                    0.0,
+                    1.0,
+                    (v) => setS(() => _filters.gradientMapStrength = v),
+                  ),
+                ],
+                const SizedBox(height: 6),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
@@ -4646,7 +5178,7 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
     );
   }
 
-  Widget _buildBucketBar() {
+  Widget _buildLiquifyBar() {
     final scheme = Theme.of(context).colorScheme;
     return Material(
       color: scheme.surface.withValues(alpha: 0.96),
@@ -4654,64 +5186,207 @@ class _StudioEditorScreenState extends State<StudioEditorScreen>
       borderRadius: BorderRadius.circular(20),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        child: Row(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
           children: [
-            BrushlyTip(
-              title: 'Edge Tolerance',
-              description: 'How closely colors must match to fill. Smart edge detection still stops at colored outlines.',
-              child: Text('Tol $_bucketTolerance', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+            Wrap(
+              spacing: 6,
+              runSpacing: 4,
+              alignment: WrapAlignment.center,
+              children: LiquifyMode.values.map((m) {
+                return ChoiceChip(
+                  visualDensity: VisualDensity.compact,
+                  showCheckmark: false,
+                  label: Text(m.label, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+                  selected: _liquifyMode == m,
+                  onSelected: (_) => setState(() => _liquifyMode = m),
+                );
+              }).toList(),
             ),
-            Expanded(
-              child: Slider(
-                min: 4,
-                max: 90,
-                value: _bucketTolerance.toDouble(),
-                onChanged: (v) => setState(() => _bucketTolerance = v.round()),
-              ),
-            ),
-            BrushlyTip(
-              title: 'Expand Fill',
-              description: 'Extends the fill slightly under borders to eliminate thin white seams.',
-              child: Text('Exp ${_bucketExpandPx}px', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
-            ),
-            SizedBox(
-              width: 92,
-              child: Slider(
-                min: 0,
-                max: 4,
-                divisions: 4,
-                value: _bucketExpandPx.toDouble(),
-                onChanged: (v) => setState(() => _bucketExpandPx = v.round()),
-              ),
-            ),
-            BrushlyTip(
-              title: _bucketGapRecognition ? 'Gap Close: ON' : 'Gap Close: OFF',
-              description: 'Uses morphological closing to seal small lineart gaps without adding white halos.',
-              child: IconButton(
-                visualDensity: VisualDensity.compact,
-                icon: Icon(
-                  Icons.join_inner,
-                  size: 18,
-                  color: _bucketGapRecognition ? scheme.primary : scheme.onSurfaceVariant,
+            Row(
+              children: [
+                SizedBox(
+                  width: 58,
+                  child: Text(
+                    'Str ${(_liquifyStrength * 100).round()}%',
+                    style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700),
+                  ),
                 ),
-                onPressed: () => setState(() => _bucketGapRecognition = !_bucketGapRecognition),
-              ),
-            ),
-            BrushlyTip(
-              title: _bucketActiveLayerOnly ? 'Scope: Current Layer Only' : 'Scope: All Visible Layers',
-              description: _bucketActiveLayerOnly
-                  ? 'Bucket only sees this layer so other layers never interfere.'
-                  : 'Bucket fills using outlines across all visible layers.',
-              child: IconButton(
-                visualDensity: VisualDensity.compact,
-                icon: Icon(
-                  _bucketActiveLayerOnly ? Icons.filter_1 : Icons.layers,
-                  size: 18,
-                  color: _bucketActiveLayerOnly ? scheme.primary : scheme.onSurfaceVariant,
+                Expanded(
+                  child: Slider(
+                    min: 0.1,
+                    max: 1.0,
+                    value: _liquifyStrength.clamp(0.1, 1.0).toDouble(),
+                    onChanged: (v) => setState(() => _liquifyStrength = v),
+                  ),
                 ),
-                onPressed: () => setState(() => _bucketActiveLayerOnly = !_bucketActiveLayerOnly),
+                Text(
+                  'Rad ${(_brushSize * 1.45).round()}',
+                  style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBucketBar() {
+    final scheme = Theme.of(context).colorScheme;
+    final refLayer = _referenceLayer;
+    return Material(
+      color: scheme.surface.withValues(alpha: 0.96),
+      elevation: 4,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final m in BucketMode.values)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: ChoiceChip(
+                        visualDensity: VisualDensity.compact,
+                        showCheckmark: false,
+                        label: Text(m.label, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600)),
+                        selected: _bucketMode == m,
+                        onSelected: (_) => setState(() => _bucketMode = m),
+                      ),
+                    ),
+                  if (_bucketMode != BucketMode.fill) ...[
+                    const SizedBox(width: 4),
+                    FilterChip(
+                      visualDensity: VisualDensity.compact,
+                      showCheckmark: false,
+                      label: Text(
+                        _gradientUseSecondary ? '2-Color' : 'Fade Out',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      selected: _gradientUseSecondary,
+                      onSelected: (v) => setState(() => _gradientUseSecondary = v),
+                    ),
+                    if (_gradientUseSecondary)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: GestureDetector(
+                          onTap: () {
+                            showModalBottomSheet<void>(
+                              context: context,
+                              isScrollControlled: true,
+                              constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.9),
+                              builder: (_) => ColorPickerSheet(
+                                initialColor: _gradientToColor,
+                                palette: _palette,
+                                recentColors: _recentColors,
+                                onColorChanged: (c) => setState(() => _gradientToColor = c),
+                                onSavePaletteColor: (c) => setState(() {
+                                  final v = c.toARGB32();
+                                  if (!_palette.contains(v)) _palette.add(v);
+                                  _recordRecentColor(c);
+                                }),
+                              ),
+                            );
+                          },
+                          child: Container(
+                            width: 24,
+                            height: 24,
+                            decoration: BoxDecoration(
+                              color: _gradientToColor,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: scheme.outline),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ] else if (refLayer != null) ...[
+                    const SizedBox(width: 4),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: scheme.primaryContainer,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        'REF: ${refLayer.name}',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          color: scheme.onPrimaryContainer,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
+            if (_bucketMode == BucketMode.fill)
+              Row(
+                children: [
+                  BrushlyTip(
+                    title: 'Edge Tolerance',
+                    description: 'How closely colors must match to fill. Smart edge detection still stops at colored outlines.',
+                    child: Text('Tol $_bucketTolerance', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                  ),
+                  Expanded(
+                    child: Slider(
+                      min: 4,
+                      max: 90,
+                      value: _bucketTolerance.toDouble(),
+                      onChanged: (v) => setState(() => _bucketTolerance = v.round()),
+                    ),
+                  ),
+                  BrushlyTip(
+                    title: 'Expand Fill',
+                    description: 'Extends the fill slightly under borders to eliminate thin white seams.',
+                    child: Text('Exp ${_bucketExpandPx}px', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                  ),
+                  SizedBox(
+                    width: 82,
+                    child: Slider(
+                      min: 0,
+                      max: 4,
+                      divisions: 4,
+                      value: _bucketExpandPx.toDouble(),
+                      onChanged: (v) => setState(() => _bucketExpandPx = v.round()),
+                    ),
+                  ),
+                  BrushlyTip(
+                    title: _bucketGapRecognition ? 'Gap Close: ON' : 'Gap Close: OFF',
+                    description: 'Uses morphological closing to seal small lineart gaps without adding white halos.',
+                    child: IconButton(
+                      visualDensity: VisualDensity.compact,
+                      icon: Icon(
+                        Icons.join_inner,
+                        size: 18,
+                        color: _bucketGapRecognition ? scheme.primary : scheme.onSurfaceVariant,
+                      ),
+                      onPressed: () => setState(() => _bucketGapRecognition = !_bucketGapRecognition),
+                    ),
+                  ),
+                  if (refLayer == null)
+                    BrushlyTip(
+                      title: _bucketActiveLayerOnly ? 'Scope: Current Layer Only' : 'Scope: All Visible Layers',
+                      description: _bucketActiveLayerOnly
+                          ? 'Bucket only sees this layer so other layers never interfere.'
+                          : 'Bucket fills using outlines across all visible layers.',
+                      child: IconButton(
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(
+                          _bucketActiveLayerOnly ? Icons.filter_1 : Icons.layers,
+                          size: 18,
+                          color: _bucketActiveLayerOnly ? scheme.primary : scheme.onSurfaceVariant,
+                        ),
+                        onPressed: () => setState(() => _bucketActiveLayerOnly = !_bucketActiveLayerOnly),
+                      ),
+                    ),
+                ],
+              ),
           ],
         ),
       ),
@@ -5196,5 +5871,98 @@ class _ActiveStrokePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _ActiveStrokePainter oldDelegate) => true;
 }
+
+class _GradientHandlePainter extends CustomPainter {
+  const _GradientHandlePainter({
+    required this.start,
+    required this.end,
+    required this.colorA,
+    required this.colorB,
+  });
+
+  final Offset start;
+  final Offset end;
+  final Color colorA;
+  final Color colorB;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawLine(
+      start,
+      end,
+      Paint()
+        ..color = Colors.white
+        ..strokeWidth = 4.5
+        ..strokeCap = StrokeCap.round,
+    );
+    canvas.drawLine(
+      start,
+      end,
+      Paint()
+        ..color = Colors.blueAccent
+        ..strokeWidth = 2.2
+        ..strokeCap = StrokeCap.round,
+    );
+    for (final item in [(start, colorA), (end, colorB)]) {
+      canvas.drawCircle(item.$1, 13, Paint()..color = Colors.white);
+      canvas.drawCircle(item.$1, 10, Paint()..color = item.$2);
+      canvas.drawCircle(
+        item.$1,
+        13,
+        Paint()
+          ..color = Colors.black87
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.6,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _GradientHandlePainter oldDelegate) =>
+      oldDelegate.start != start ||
+      oldDelegate.end != end ||
+      oldDelegate.colorA != colorA ||
+      oldDelegate.colorB != colorB;
+}
+
+class _LiquifyCursorPainter extends CustomPainter {
+  const _LiquifyCursorPainter({
+    required this.center,
+    required this.radius,
+  });
+
+  final Offset center;
+  final double radius;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..color = Colors.white.withValues(alpha: 0.75)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.6,
+    );
+    canvas.drawCircle(
+      center,
+      radius,
+      Paint()
+        ..color = Colors.blueAccent.withValues(alpha: 0.9)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.4,
+    );
+    canvas.drawCircle(
+      center,
+      3.5,
+      Paint()..color = Colors.blueAccent,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _LiquifyCursorPainter oldDelegate) =>
+      oldDelegate.center != center || oldDelegate.radius != radius;
+}
+
 
 

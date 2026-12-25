@@ -20,6 +20,8 @@ class LayerPanelSheet extends StatelessWidget {
     required this.onBlendModeChanged,
     required this.onToggleClipping,
     required this.onToggleAlphaLock,
+    required this.onToggleLock,
+    required this.onToggleReference,
     required this.onBgModeChanged,
     required this.onReorder,
     required this.onOpenFilters,
@@ -41,6 +43,8 @@ class LayerPanelSheet extends StatelessWidget {
   final ValueChanged<String> onBlendModeChanged;
   final VoidCallback onToggleClipping;
   final VoidCallback onToggleAlphaLock;
+  final VoidCallback onToggleLock;
+  final VoidCallback onToggleReference;
   final ValueChanged<CanvasBgMode> onBgModeChanged;
   final void Function(int oldIdx, int newIdx) onReorder;
   final VoidCallback onOpenFilters;
@@ -181,6 +185,32 @@ class LayerPanelSheet extends StatelessWidget {
                                 padding: EdgeInsets.only(left: 4),
                                 child: Text('α', style: TextStyle(fontWeight: FontWeight.w800)),
                               ),
+                            if (layer.isReference)
+                              Container(
+                                margin: const EdgeInsets.only(left: 6),
+                                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color: scheme.primaryContainer,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  'REF',
+                                  style: TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: scheme.onPrimaryContainer,
+                                  ),
+                                ),
+                              ),
+                            if (layer.locked)
+                              Padding(
+                                padding: const EdgeInsets.only(left: 5),
+                                child: Icon(
+                                  Icons.lock_outline,
+                                  size: 15,
+                                  color: scheme.onSurfaceVariant,
+                                ),
+                              ),
                           ],
                         ),
                         subtitle: Text(
@@ -220,50 +250,77 @@ class LayerPanelSheet extends StatelessWidget {
                 ],
               ),
               const SizedBox(height: 8),
-              // Bottom strip: Clipping Mask, Alpha Lock, Blend Mode
-              Row(
+              // Bottom strip: Clipping Mask, Alpha Lock, Reference, Layer Lock, Blend Mode
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   BrushlyTip(
                     title: 'Clipping Mask',
                     description: 'Limits this layer to appear only inside painted pixels of the layer below.',
                     child: FilterChip(
-                      label: const Text('Clip'),
+                      visualDensity: VisualDensity.compact,
+                      label: const Text('Clip', style: TextStyle(fontSize: 11.5)),
                       selected: active.clippingMask,
                       onSelected: (_) => onToggleClipping(),
                     ),
                   ),
-                  const SizedBox(width: 8),
                   BrushlyTip(
                     title: 'Alpha Lock',
                     description: 'Locks transparent pixels so you only recolor existing strokes on this layer.',
                     child: FilterChip(
-                      label: const Text('α Lock'),
+                      visualDensity: VisualDensity.compact,
+                      label: const Text('α Lock', style: TextStyle(fontSize: 11.5)),
                       selected: active.alphaLock,
                       onSelected: (_) => onToggleAlphaLock(),
                     ),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: BrushlyTip(
-                      title: 'Blend Mode',
-                      description: 'Controls how this layer mixes with colors underneath (Normal, Multiply, Screen, etc.).',
-                      child: DropdownButtonFormField<String>(
-                        initialValue: active.blendModeId,
-                        decoration: const InputDecoration(
-                          isDense: true,
-                          border: OutlineInputBorder(),
-                          contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                        ),
-                        items: kBlendModes
-                            .map((m) => DropdownMenuItem(value: m.id, child: Text(m.label)))
-                            .toList(),
-                        onChanged: (v) {
-                          if (v != null) onBlendModeChanged(v);
-                        },
+                  BrushlyTip(
+                    title: 'Reference Layer',
+                    description: 'Makes Bucket Fill & Magic Wand read outlines from this layer while painting onto another.',
+                    child: FilterChip(
+                      visualDensity: VisualDensity.compact,
+                      label: const Text('Ref', style: TextStyle(fontSize: 11.5)),
+                      selected: active.isReference,
+                      onSelected: (_) => onToggleReference(),
+                    ),
+                  ),
+                  BrushlyTip(
+                    title: 'Lock Layer',
+                    description: 'Prevents accidental drawing, erasing, filling, or moving on this layer.',
+                    child: FilterChip(
+                      visualDensity: VisualDensity.compact,
+                      avatar: Icon(
+                        active.locked ? Icons.lock : Icons.lock_open,
+                        size: 14,
                       ),
+                      label: const Text('Lock', style: TextStyle(fontSize: 11.5)),
+                      selected: active.locked,
+                      onSelected: (_) => onToggleLock(),
                     ),
                   ),
                 ],
+              ),
+              const SizedBox(height: 8),
+              BrushlyTip(
+                title: 'Blend Mode',
+                description: 'Controls how this layer mixes with colors underneath (Normal, Multiply, Screen, etc.).',
+                child: DropdownButtonFormField<String>(
+                  initialValue: active.blendModeId,
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    labelText: 'Blend Mode',
+                    border: OutlineInputBorder(),
+                    contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  ),
+                  items: kBlendModes
+                      .map((m) => DropdownMenuItem(value: m.id, child: Text(m.label)))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v != null) onBlendModeChanged(v);
+                  },
+                ),
               ),
               const SizedBox(height: 6),
               Row(

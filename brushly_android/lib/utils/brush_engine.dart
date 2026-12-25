@@ -34,6 +34,8 @@ class BrushEngine {
     required bool isEraser,
     StabilizerSettings? stabilizer,
     List<double>? timestampsMs,
+    List<double>? pressures,
+    List<double>? tilts,
     int seed = 1337,
   }) {
     if (pts.isEmpty) return;
@@ -88,6 +90,15 @@ class BrushEngine {
         timestampsMs != null &&
         timestampsMs.length == pts.length;
     final speedSens = (stabilizer?.speedSensitivity ?? 0.65).clamp(0.1, 1.0).toDouble();
+    final hasStylusPressure = (stabilizer?.stylusPressure ?? true) &&
+        pressures != null &&
+        pressures.length == pts.length;
+    final hasStylusOpacity = (stabilizer?.stylusOpacity ?? true) &&
+        pressures != null &&
+        pressures.length == pts.length;
+    final hasStylusTilt = (stabilizer?.stylusTilt ?? true) &&
+        tilts != null &&
+        tilts.length == pts.length;
 
     var carry = 0.0;
     for (var i = 1; i < pts.length; i++) {
@@ -147,8 +158,38 @@ class BrushEngine {
           alphaJitter = (1.0 - rAlpha * 0.45 * brush.jitter).clamp(0.35, 1.0).toDouble();
         }
 
-        final radius = math.max(0.7, brushSize * 0.5 * speedMult * taperMult * sizeJitter);
-        final alpha = (baseAlpha * alphaJitter).clamp(0.02, 1.0).toDouble();
+        // Hardware stylus pressure & tilt curves (only active when real stylus samples exist).
+        var stylusSizeMult = 1.0;
+        var stylusAlphaMult = 1.0;
+        if (hasStylusPressure) {
+          final p0 = pressures[i - 1];
+          final p1 = pressures[i];
+          final p = (p0 + (p1 - p0) * tSeg).clamp(0.05, 1.0).toDouble();
+          final curved = math.pow(p, 0.85).toDouble();
+          stylusSizeMult = (0.22 + 0.98 * curved).clamp(0.22, 1.2).toDouble();
+        }
+        if (hasStylusOpacity) {
+          final p0 = pressures[i - 1];
+          final p1 = pressures[i];
+          final p = (p0 + (p1 - p0) * tSeg).clamp(0.05, 1.0).toDouble();
+          stylusAlphaMult = (0.28 + 0.72 * p).clamp(0.28, 1.0).toDouble();
+        }
+        if (hasStylusTilt) {
+          final t0 = tilts[i - 1];
+          final t1 = tilts[i];
+          final tiltRad = (t0 + (t1 - t0) * tSeg).clamp(0.0, 1.35).toDouble();
+          // Tilting stylus sideways gently widens graphite/charcoal/paint strokes for shading.
+          if (tiltRad > 0.35 && (brush.category == 'Sketch' || brush.grain >= 0.4)) {
+            stylusSizeMult *= (1.0 + ((tiltRad - 0.35) / 1.0) * 0.85).clamp(1.0, 1.85).toDouble();
+            stylusAlphaMult *= (1.0 - ((tiltRad - 0.35) / 1.0) * 0.25).clamp(0.65, 1.0).toDouble();
+          }
+        }
+
+        final radius = math.max(
+          0.7,
+          brushSize * 0.5 * (hasStylusPressure ? stylusSizeMult : speedMult) * taperMult * sizeJitter,
+        );
+        final alpha = (baseAlpha * alphaJitter * stylusAlphaMult).clamp(0.02, 1.0).toDouble();
 
         _drawSingleDab(
           canvas: canvas,

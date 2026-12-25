@@ -1,5 +1,8 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
+import 'package:image_picker/image_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import '../utils/raster_ops.dart';
 
 class ColorPickerSheet extends StatefulWidget {
   const ColorPickerSheet({
@@ -25,7 +28,9 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
   late HSVColor _hsv;
   late double _alpha;
   late Color _prev;
-  int _tab = 0; // 0: Palette, 1: RGB, 2: HSB
+  int _tab = 0; // 0: Palette, 1: Harmony, 2: RGB, 3: HSB
+  List<Color> _photoPalette = [];
+  bool _extracting = false;
   final TextEditingController _hexCtrl = TextEditingController();
 
   @override
@@ -56,6 +61,81 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
   void _emit() {
     _syncHex();
     widget.onColorChanged(_current);
+  }
+
+  HSVColor _shifted(double deg) => _hsv.withHue((_hsv.hue + deg + 360.0) % 360.0);
+
+  Future<void> _extractFromPhoto() async {
+    if (_extracting) return;
+    setState(() => _extracting = true);
+    try {
+      final picker = ImagePicker();
+      final file = await picker.pickImage(source: ImageSource.gallery, maxWidth: 480, maxHeight: 480);
+      if (file == null || !mounted) return;
+      final bytes = await file.readAsBytes();
+      final codec = await ui.instantiateImageCodec(bytes, targetWidth: 120);
+      final frame = await codec.getNextFrame();
+      final img = frame.image;
+      final raster = await RasterOps.rasterizeForAnalysis(img, maxSide: 120);
+      img.dispose();
+      final colors = await RasterOps.extractPaletteAsync(raster.rgba, count: 6);
+      if (!mounted) return;
+      setState(() {
+        _photoPalette = colors.map((v) => Color(v)).toList();
+      });
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not extract colors from that image.')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _extracting = false);
+    }
+  }
+
+  Widget _swatchButton(Color color, ColorScheme scheme, {double size = 32}) {
+    return GestureDetector(
+      onTap: () => setState(() {
+        _hsv = HSVColor.fromColor(color);
+        _alpha = color.a;
+        _emit();
+      }),
+      onLongPress: () => widget.onSavePaletteColor(color),
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          color: color,
+          borderRadius: BorderRadius.circular(9),
+          border: Border.all(color: scheme.outlineVariant),
+        ),
+      ),
+    );
+  }
+
+  Widget _harmonyRow(String title, List<Color> swatches, ColorScheme scheme) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        children: [
+          SizedBox(
+            width: 82,
+            child: Text(
+              title,
+              style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: scheme.onSurfaceVariant),
+            ),
+          ),
+          Expanded(
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [for (final sw in swatches) _swatchButton(sw, scheme, size: 28)],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -97,8 +177,8 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
-              // Interactive Hue Ring + SV Diamond
+              const SizedBox(height: 10),
+              // Interactive Hue Ring + SV Square
               SizedBox(
                 width: 210,
                 height: 210,
@@ -110,7 +190,7 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
                   ),
                 ),
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               Row(
                 children: [
                   SizedBox(
@@ -195,46 +275,124 @@ class _ColorPickerSheetState extends State<ColorPickerSheet> {
                 ),
                 const SizedBox(height: 10),
               ],
-              const SizedBox(height: 8),
-              SegmentedButton<int>(
-                segments: const [
-                  ButtonSegment(value: 0, label: Text('Palette')),
-                  ButtonSegment(value: 1, label: Text('RGB')),
-                  ButtonSegment(value: 2, label: Text('HSB')),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                alignment: WrapAlignment.center,
+                children: [
+                  for (final entry in const [
+                    (0, 'Palette'),
+                    (1, 'Harmony'),
+                    (2, 'RGB'),
+                    (3, 'HSB'),
+                  ])
+                    ChoiceChip(
+                      visualDensity: VisualDensity.compact,
+                      showCheckmark: false,
+                      label: Text(entry.$2, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                      selected: _tab == entry.$1,
+                      onSelected: (_) => setState(() => _tab = entry.$1),
+                    ),
                 ],
-                selected: {_tab},
-                onSelectionChanged: (s) => setState(() => _tab = s.first),
               ),
-              const SizedBox(height: 12),
-              if (_tab == 0)
+              const SizedBox(height: 10),
+              if (_tab == 0) ...[
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
                   children: [
                     for (final hex in widget.palette)
-                      GestureDetector(
-                        onTap: () => setState(() {
-                          _hsv = HSVColor.fromColor(Color(hex));
-                          _emit();
-                        }),
-                        child: Container(
-                          width: 34,
-                          height: 34,
-                          decoration: BoxDecoration(
-                            color: Color(hex),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: scheme.outlineVariant),
-                          ),
-                        ),
-                      ),
+                      _swatchButton(Color(hex), scheme, size: 34),
                     ActionChip(
                       avatar: const Icon(Icons.add, size: 16),
                       label: const Text('Save'),
                       onPressed: () => widget.onSavePaletteColor(_current),
                     ),
+                    ActionChip(
+                      avatar: _extracting
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.photo_filter_outlined, size: 16),
+                      label: const Text('From Photo'),
+                      onPressed: _extracting ? null : _extractFromPhoto,
+                    ),
                   ],
-                )
-              else if (_tab == 1) ...[
+                ),
+                if (_photoPalette.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      Text(
+                        'Extracted from Photo',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: () {
+                          for (final col in _photoPalette) {
+                            widget.onSavePaletteColor(col);
+                          }
+                        },
+                        child: const Text('Save All'),
+                      ),
+                    ],
+                  ),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final pc in _photoPalette) _swatchButton(pc, scheme, size: 32),
+                    ],
+                  ),
+                ],
+              ] else if (_tab == 1) ...[
+                _harmonyRow(
+                  'Complement',
+                  [_hsv.toColor(), _shifted(180).toColor()],
+                  scheme,
+                ),
+                _harmonyRow(
+                  'Analogous',
+                  [_shifted(-30).toColor(), _hsv.toColor(), _shifted(30).toColor()],
+                  scheme,
+                ),
+                _harmonyRow(
+                  'Triadic',
+                  [_hsv.toColor(), _shifted(120).toColor(), _shifted(240).toColor()],
+                  scheme,
+                ),
+                _harmonyRow(
+                  'Split-Comp',
+                  [_hsv.toColor(), _shifted(150).toColor(), _shifted(210).toColor()],
+                  scheme,
+                ),
+                _harmonyRow(
+                  'Mono Ramp',
+                  [
+                    _hsv.withValue(0.22).withSaturation((_hsv.saturation * 1.1).clamp(0.0, 1.0).toDouble()).toColor(),
+                    _hsv.withValue(0.45).toColor(),
+                    _hsv.toColor(),
+                    _hsv.withValue(0.88).withSaturation((_hsv.saturation * 0.55).clamp(0.0, 1.0).toDouble()).toColor(),
+                    _hsv.withValue(0.98).withSaturation((_hsv.saturation * 0.2).clamp(0.0, 1.0).toDouble()).toColor(),
+                  ],
+                  scheme,
+                ),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'Tip: Long-press any harmony swatch to save it to your palette.',
+                    style: TextStyle(fontSize: 10.5, color: scheme.onSurfaceVariant),
+                  ),
+                ),
+              ] else if (_tab == 2) ...[
                 _channelRow('R', rInt.toDouble(), 255, Colors.red, (v) {
                   setState(() {
                     _hsv = HSVColor.fromColor(Color.fromARGB(255, v.round(), gInt, bInt));
