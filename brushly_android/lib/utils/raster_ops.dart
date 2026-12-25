@@ -986,10 +986,12 @@ class RasterOps {
           p01r = src[i01]; p01g = src[i01 + 1]; p01b = src[i01 + 2]; p01a = src[i01 + 3];
           p11r = src[i11]; p11g = src[i11 + 1]; p11b = src[i11 + 2]; p11a = src[i11 + 3];
         } else {
+          final nx = math.min<int>(width - 1, ix + 1);
+          final ny = math.min<int>(height - 1, iy + 1);
           final i00 = (iy * width + ix) * 4;
-          final i10 = (iy * width + math.min(width - 1, ix + 1)) * 4;
-          final i01 = (math.min(height - 1, iy + 1) * width + ix) * 4;
-          final i11 = (math.min(height - 1, iy + 1) * width + math.min(width - 1, ix + 1)) * 4;
+          final i10 = (iy * width + nx) * 4;
+          final i01 = (ny * width + ix) * 4;
+          final i11 = (ny * width + nx) * 4;
           p00r = rgba[i00]; p00g = rgba[i00 + 1]; p00b = rgba[i00 + 2]; p00a = rgba[i00 + 3];
           p10r = rgba[i10]; p10g = rgba[i10 + 1]; p10b = rgba[i10 + 2]; p10a = rgba[i10 + 3];
           p01r = rgba[i01]; p01g = rgba[i01 + 1]; p01b = rgba[i01 + 2]; p01a = rgba[i01 + 3];
